@@ -3,6 +3,7 @@ import {
   MAX_ACTIVITY_CHARS,
   MAX_ASK_TIMEOUT_MS,
   MAX_PRESENCE_INSTANCES,
+  MAX_PRESENCE_SESSIONS,
   MAX_RETAINED_REQUESTS,
   MAX_SUMMARY_CHARS,
   MAX_TASK_CHARS,
@@ -37,7 +38,14 @@ import type {
   SessionSummary,
   Waiter,
 } from "./model.js";
-import { connectedSessionIDs, readPresence, writePresence } from "./presence.js";
+import {
+  connectedSessionIDs,
+  isSessionConnected,
+  purgePresence,
+  readPresence,
+  removePresence,
+  writePresence,
+} from "./presence.js";
 import {
   currentSession,
   listSessions,
@@ -59,6 +67,7 @@ type Admission = {
   targetID: string;
   senderID: string;
   label: string;
+  requireConnected?: boolean;
   onRetained?: () => void;
   onFailure?: () => void;
 };
@@ -72,6 +81,29 @@ type Delivery = {
   intent: string;
   subject: string;
 };
+
+/**
+ * A present snapshot, including an empty one, is authoritative over the legacy
+ * route. Absent means the payload is a legacy single-session registration.
+ * Presence is advisory: malformed or duplicate tab entries are filtered, and
+ * existence is not rechecked for each open tab on every heartbeat.
+ */
+function snapshotSessionIDs(values: readonly string[] | undefined): string[] | undefined {
+  if (values === undefined) return undefined;
+  const sessionIDs: string[] = [];
+  for (const value of values) {
+    if (!FULL_SESSION_ID.test(value)) continue;
+    if (!sessionIDs.includes(value)) sessionIDs.push(value);
+    if (sessionIDs.length >= MAX_PRESENCE_SESSIONS) break;
+  }
+  return sessionIDs;
+}
+
+function requireRevision(revision: number | undefined): void {
+  if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) {
+    throw new SessionCommsError("revision must be a non-negative integer.");
+  }
+}
 
 /**
  * Local coordination state for one plugin instance. Pending asks live only in memory.
@@ -209,12 +241,8 @@ export class SessionCommsService {
     this.ownedPresence.clear();
     if (owned.length === 0) return;
     try {
-      const leases = await readPresence(this.ctx, this.coordination.presenceNow());
-      let changed = false;
-      for (const instanceID of owned) {
-        if (leases.delete(instanceID)) changed = true;
-      }
-      if (changed) await writePresence(this.ctx, leases);
+      const now = this.coordination.presenceNow();
+      for (const instanceID of owned) await removePresence(this.ctx, instanceID, undefined, now);
     } catch {
       // The 45-second lease bounds a lease left by an unconfirmed cleanup write.
     }
@@ -255,6 +283,28 @@ export class SessionCommsService {
         .filter((request) => request.to === sessionID)
         .map((request) => this.receiptOf(request)),
     };
+  }
+
+  /**
+   * Asks for this session that still await an answer, including one whose queue
+   * admission is in flight with its pre-bound message ID. Used only to scope
+   * reply guidance alongside context-event metadata; never as authorization or
+   * as a source of peer text.
+   */
+  openAsks(sessionID: string): RequestRecord[] {
+    return [...this.requests.values()].filter(
+      (request) =>
+        request.kind === "ask" &&
+        request.to === sessionID &&
+        request.messageID !== undefined &&
+        request.replyInFlight !== true &&
+        (request.pending === undefined || request.pending === "admission") &&
+        request.uncertain === undefined &&
+        request.state !== "replied" &&
+        request.state !== "cancel-requested" &&
+        request.state !== "failed" &&
+        request.state !== "uncertain",
+    );
   }
 
   async list(
@@ -307,15 +357,23 @@ export class SessionCommsService {
   }
 
   /** Advisory only. A valid lease does not authenticate or authorize the session. */
-  private async admitPresence(instanceID: string, sessionID: string | undefined): Promise<PresenceOutput> {
+  private async admitPresence(
+    instanceID: string,
+    sessionID: string | undefined,
+    sessionIDs: readonly string[] | undefined,
+    revision: number | undefined,
+  ): Promise<PresenceOutput> {
     if (this.disposed) throw new SessionCommsError("Session Comms service is disposed; presence was not registered.");
     if (!INSTANCE_ID.test(instanceID)) {
       throw new SessionCommsError(
         "instanceID must be 1-64 non-space printable ASCII characters.",
       );
     }
+    requireRevision(revision);
+    const snapshot = snapshotSessionIDs(sessionIDs);
     let route: string | null = null;
-    if (sessionID !== undefined) {
+    // A snapshot owns the connected set; the legacy route is validated only when absent.
+    if (snapshot === undefined && sessionID !== undefined) {
       if (!FULL_SESSION_ID.test(sessionID)) {
         throw new SessionCommsError("sessionID must be a full session ID starting with ses_.");
       }
@@ -329,7 +387,9 @@ export class SessionCommsService {
       }
       route = sessionID;
     }
-    const leases = await readPresence(this.ctx, this.coordination.presenceNow());
+    const now = this.coordination.presenceNow();
+    const expired: string[] = [];
+    const leases = await readPresence(this.ctx, now, expired);
     if (this.disposed) {
       throw new SessionCommsError("Session Comms service is disposed; presence was not registered.");
     }
@@ -337,47 +397,74 @@ export class SessionCommsService {
     for (const ownedID of this.ownedPresence) {
       if (!leases.has(ownedID)) this.ownedPresence.delete(ownedID);
     }
+    // Sequential capacity is preserved. The host has no compare-and-swap, so
+    // concurrent admission can briefly exceed the limit by in-flight writes.
     if (!leases.has(instanceID) && leases.size >= MAX_PRESENCE_INSTANCES) {
       throw new SessionCommsError(
         `Presence registry is full (limit ${MAX_PRESENCE_INSTANCES}). Wait for an expired lease.`,
       );
     }
-    leases.set(instanceID, {
-      sessionID: route,
-      expiresAt: this.coordination.presenceNow() + PRESENCE_LEASE_MS,
-    });
-    await writePresence(this.ctx, leases);
-    if (this.disposed) {
+    for (const stale of expired) {
+      if (stale === instanceID) continue;
       try {
-        const after = await readPresence(this.ctx, this.coordination.presenceNow());
-        if (after.delete(instanceID)) await writePresence(this.ctx, after);
+        await purgePresence(this.ctx, stale, now);
       } catch {
-        // The lease still expires within the 45-second bound.
+        // Pruning is best effort; the stale key stays ignored by expiry.
+      }
+    }
+    const written = await writePresence(
+      this.ctx,
+      instanceID,
+      {
+        sessionID: route,
+        ...(snapshot === undefined ? {} : { sessionIDs: snapshot }),
+        expiresAt: now + PRESENCE_LEASE_MS,
+      },
+      revision,
+      now,
+    );
+    if (this.disposed) {
+      if (written.applied) {
+        try {
+          await removePresence(this.ctx, instanceID, revision, now);
+        } catch {
+          // The lease still expires within the 45-second bound.
+        }
       }
       throw new SessionCommsError("Session Comms service is disposed; presence was not registered.");
     }
-    this.ownedPresence.add(instanceID);
-    return { instanceID, sessionID: route };
+    if (written.applied) this.ownedPresence.add(instanceID);
+    return { instanceID, sessionID: written.sessionID };
   }
 
-  registerPresence(instanceID: string, sessionID: string | undefined): Promise<PresenceOutput> {
-    return this.admitPresence(instanceID, sessionID);
+  registerPresence(
+    instanceID: string,
+    sessionID: string | undefined,
+    sessionIDs?: readonly string[],
+    revision?: number,
+  ): Promise<PresenceOutput> {
+    return this.admitPresence(instanceID, sessionID, sessionIDs, revision);
   }
 
   /** Heartbeat also registers, so a missing entry after a server reload recovers. */
-  heartbeatPresence(instanceID: string, sessionID: string | undefined): Promise<PresenceOutput> {
-    return this.admitPresence(instanceID, sessionID);
+  heartbeatPresence(
+    instanceID: string,
+    sessionID: string | undefined,
+    sessionIDs?: readonly string[],
+    revision?: number,
+  ): Promise<PresenceOutput> {
+    return this.admitPresence(instanceID, sessionID, sessionIDs, revision);
   }
 
-  async unregisterPresence(instanceID: string): Promise<PresenceOutput> {
+  async unregisterPresence(instanceID: string, revision?: number): Promise<PresenceOutput> {
     if (!INSTANCE_ID.test(instanceID)) {
       throw new SessionCommsError(
         "instanceID must be 1-64 non-space printable ASCII characters.",
       );
     }
-    const leases = await readPresence(this.ctx, this.coordination.presenceNow());
+    requireRevision(revision);
     this.ownedPresence.delete(instanceID);
-    if (leases.delete(instanceID)) await writePresence(this.ctx, leases);
+    await removePresence(this.ctx, instanceID, revision, this.coordination.presenceNow());
     return { instanceID, sessionID: null };
   }
 
@@ -460,7 +547,13 @@ export class SessionCommsService {
     sessionID: string,
     target: string,
     directory: string | undefined,
+    fullIDOnly = false,
   ): Promise<SessionSummary> {
+    if (fullIDOnly && !FULL_SESSION_ID.test(target.trim())) {
+      throw new SessionCommsError(
+        `Agent send, ask, and handover require a full session ID from the connected roster. Received ${quote(target.trim())}. Titles, prefixes, and aliases are not accepted.`,
+      );
+    }
     const resolved = await resolveSession(this.ctx, target, {
       aliases: await loadAliases(this.ctx),
       ...(directory ? { directory } : {}),
@@ -471,15 +564,28 @@ export class SessionCommsService {
     return resolved;
   }
 
+  /**
+   * Checked after permission and again after the durable intent, immediately
+   * before the queue call. A closed target fails as confirmed not sent.
+   */
+  private async requireConnected(targetID: string): Promise<void> {
+    if (await isSessionConnected(this.ctx, this.coordination.presenceNow(), targetID)) return;
+    throw new SessionCommsError(
+      `Target session ${quote(targetID)} is not connected. Use a full session ID from the connected roster.`,
+    );
+  }
+
   private async queue(
     targetID: string,
     envelope: PeerEnvelope,
     kind: EnvelopeKind,
     requestID: string,
     senderID: string,
+    messageID?: string,
   ): Promise<string | undefined> {
     const result = await this.ctx.session.prompt({
       sessionID: targetID,
+      ...(messageID === undefined ? {} : { id: messageID }),
       text: formatEnvelope(envelope),
       delivery: "queue",
       metadata: {
@@ -558,6 +664,7 @@ export class SessionCommsService {
       attachments,
       createdAt: Date.now(),
       state: "admitted",
+      ...(kind === "ask" ? { messageID: newID("msg") } : {}),
       inFlight: true,
     };
   }
@@ -606,11 +713,34 @@ export class SessionCommsService {
   /** Shared admission: durable intent, retention, queue, and unconfirmed-outcome reporting. */
   private async admit(admission: Admission): Promise<void> {
     const { request, envelope, kind, targetID, senderID, label } = admission;
+    if (admission.requireConnected) await this.requireConnected(targetID);
     await this.intent(request, "admission", label);
+    if (admission.requireConnected) {
+      try {
+        await this.requireConnected(targetID);
+      } catch (error) {
+        request.pending = undefined;
+        request.state = "failed";
+        request.failure = messageOf(error);
+        request.inFlight = false;
+        this.retain(request);
+        await this.tryWrite(request);
+        await this.prune();
+        await this.emit(request);
+        throw error;
+      }
+    }
     this.retain(request);
     admission.onRetained?.();
     try {
-      const admissionID = await this.queue(targetID, envelope, kind, request.id, senderID);
+      const admissionID = await this.queue(
+        targetID,
+        envelope,
+        kind,
+        request.id,
+        senderID,
+        request.messageID,
+      );
       if (admissionID !== undefined) request.admissionID = admissionID;
     } catch (error) {
       request.state = "uncertain";
@@ -696,12 +826,26 @@ export class SessionCommsService {
     await this.emit(request);
   }
 
+  private assertFollowup(request: RequestRecord): void {
+    if (request.state === "failed") {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} was not delivered; no protocol follow-up was queued.`,
+      );
+    }
+    if (request.uncertain === "admission" && request.admissionID === undefined) {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} has an unresolved admission; no protocol follow-up was queued.`,
+      );
+    }
+  }
+
   private requestFor(replyTo: string, sessionID: string): RequestRecord {
     const request = this.requests.get(replyTo);
     if (!request) throw new SessionCommsError(`Unknown or expired request ${quote(replyTo)}.`);
     if (request.to !== sessionID) {
       throw new SessionCommsError(`Session ${quote(sessionID)} is not the target of request ${quote(request.id)}.`);
     }
+    this.assertFollowup(request);
     return request;
   }
 
@@ -717,7 +861,8 @@ export class SessionCommsService {
   ): Promise<{ request: RequestRecord; target: SessionSummary }> {
     await this.init();
     const text = requiredText(input.text);
-    const target = await this.resolveTarget(input.sessionID, input.target, input.directory);
+    const agentTool = origin.via === "tool";
+    const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
     await this.assertPermission(input.sessionID, "session_comms.send", target.id, origin);
     const sender = await senderSession(this.ctx, input.sessionID);
     const request = this.newRequest("message", sender.id, target.id, text, input.attachments);
@@ -729,6 +874,7 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
+      ...(agentTool ? { requireConnected: true } : {}),
     });
     await this.complete(request, label);
     return { request, target };
@@ -753,7 +899,8 @@ export class SessionCommsService {
       throw new SessionCommsError(`timeoutMs must be an integer from 1 to ${MAX_ASK_TIMEOUT_MS}.`);
     }
     if (input.signal?.aborted) throw new SessionCommsError("Ask aborted before delivery.");
-    const target = await this.resolveTarget(input.sessionID, input.target, input.directory);
+    const agentTool = origin.via === "tool";
+    const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
     await this.assertPermission(input.sessionID, "session_comms.ask", target.id, origin);
     const sender = await senderSession(this.ctx, input.sessionID);
     if (this.waiters.size >= MAX_RETAINED_REQUESTS) {
@@ -771,6 +918,7 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
+      ...(agentTool ? { requireConnected: true } : {}),
       onRetained: () => {
         resultPromise = this.createWaiter(request, input.signal);
       },
@@ -897,6 +1045,7 @@ export class SessionCommsService {
     if (request.from !== input.sessionID) {
       throw new SessionCommsError(`Only the requesting session can cancel request ${quote(request.id)}.`);
     }
+    this.assertFollowup(request);
     if (request.cancelRequestedAt !== undefined) {
       return { request, noticeDelivered: true, duplicate: true };
     }
@@ -953,7 +1102,8 @@ export class SessionCommsService {
     const summary = boundedText(input.summary, "Handover summary", MAX_SUMMARY_CHARS);
     const task =
       input.task === undefined ? undefined : boundedText(input.task, "Handover task", MAX_TASK_CHARS);
-    const target = await this.resolveTarget(input.sessionID, input.target, input.directory);
+    const agentTool = origin.via === "tool";
+    const target = await this.resolveTarget(input.sessionID, input.target, input.directory, agentTool);
     await this.assertPermission(input.sessionID, "session_comms.handover", target.id, origin);
     const sender = await senderSession(this.ctx, input.sessionID);
     const request = this.newRequest("handover", sender.id, target.id, summary, input.attachments);
@@ -974,6 +1124,7 @@ export class SessionCommsService {
       targetID: target.id,
       senderID: sender.id,
       label,
+      ...(agentTool ? { requireConnected: true } : {}),
     });
     await this.complete(request, label);
     return { request, target };

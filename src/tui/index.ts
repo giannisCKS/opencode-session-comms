@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import { sessionCommsRpc } from "../rpc.js";
 import { createController } from "./controller.js";
+import { createPresencePublisher } from "./presence.js";
 import { resolveActiveSession } from "./session.js";
 
 function askTimeoutOption(options: Readonly<Record<string, unknown>>): number | undefined {
@@ -13,18 +14,28 @@ export default {
   id: "opencode-session-comms.tui",
   setup(context: Context) {
     const askTimeoutMs = askTimeoutOption(context.options);
+    const rpc = context.client.rpc(sessionCommsRpc);
+    const activeSession = () =>
+      resolveActiveSession({
+        route: () => context.ui.router.current(),
+        panel: () => context.ui.panel.current(),
+        tabs: () => (context.ui.tabs.enabled() ? context.ui.tabs.list() : []),
+      });
     const controller = createController({
-      rpc: context.client.rpc(sessionCommsRpc),
+      rpc,
       dialog: context.ui.dialog,
       toast: context.ui.toast,
-      activeSession: () =>
-        resolveActiveSession({
-          route: () => context.ui.router.current(),
-          panel: () => context.ui.panel.current(),
-          tabs: () => (context.ui.tabs.enabled() ? context.ui.tabs.list() : []),
-        }),
+      activeSession,
       formatPath: (value) => context.ui.format.path(value),
       ...(askTimeoutMs === undefined ? {} : { askTimeoutMs }),
+    });
+    const presence = createPresencePublisher({
+      rpc,
+      source: {
+        tabsEnabled: () => context.ui.tabs.enabled(),
+        tabs: () => context.ui.tabs.list(),
+        activeSession,
+      },
     });
 
     context.keymap.layer(() => ({
@@ -54,6 +65,12 @@ export default {
       bindings: ["session-comms.open", "session-comms.stop-wait"],
     }));
 
-    return () => controller.dispose();
+    // Start only after the keymap layer registers, so a setup failure leaves no lease.
+    presence.start();
+
+    return async () => {
+      controller.dispose();
+      await presence.dispose();
+    };
   },
 } satisfies Plugin.Definition;

@@ -9,14 +9,15 @@ export const JOURNAL_VERSION = 1;
 export const PAGE_LIMIT = 100;
 export const MAX_PAGES = 100;
 export const PREVIEW_CHARS = 240;
-export const PRESENCE_KEY = "session_comms.presence.v1";
-export const PRESENCE_VERSION = 1;
+export const PRESENCE_KEY_PREFIX = "session_comms.presence.v2.";
+export const PRESENCE_VERSION = 2;
 export const ACTIVITY_KEY_PREFIX = "session_comms.activity.v1.";
 export const ACTIVITY_VERSION = 1;
 
 export const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const FULL_SESSION_ID = /^ses_[0-9A-Za-z]{26}$/;
 export const REQUEST_ID = /^req_[0-9a-f]{32}$/;
+export const MESSAGE_ID = /^msg_[0-9A-Za-z]{1,64}$/;
 export const SESSION_REF = /^ses_[^\s]{1,196}$/;
 export const INSTANCE_ID = /^[!-~]{1,64}$/;
 export const ACTIVITY_SESSION_ID = /^ses_[0-9A-Za-z_-]{1,196}$/;

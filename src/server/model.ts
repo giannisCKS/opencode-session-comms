@@ -50,6 +50,8 @@ export type RequestRecord = {
   createdAt: number;
   state: Receipt["state"];
   owner?: symbol;
+  /** Pre-bound initial inbox message ID; not part of the public receipt. */
+  messageID?: string;
   inFlight?: boolean;
   admissionID?: string;
   acknowledgedAt?: number;
@@ -75,6 +77,7 @@ export type JournalRecord = {
   to: string;
   createdAt: number;
   state: Receipt["state"];
+  messageID?: string;
   pending?: PendingAction;
   uncertain?: PendingAction;
   admissionID?: string;
@@ -127,7 +130,10 @@ export type PeerEnvelope = {
 };
 
 export type PresenceLease = {
+  /** Legacy single-session route. Used only when `sessionIDs` is absent. */
   sessionID: string | null;
+  /** Authoritative open-tab snapshot when present; an empty list means none. */
+  sessionIDs?: string[];
   expiresAt: number;
 };
 

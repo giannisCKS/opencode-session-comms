@@ -1,4 +1,4 @@
-import { JOURNAL_KEY_PREFIX, JOURNAL_VERSION, PENDING_ACTIONS, PREVIEW_CHARS, RECEIPT_STATES, REQUEST_ID, SESSION_REF } from "./constants.js";
+import { JOURNAL_KEY_PREFIX, JOURNAL_VERSION, MESSAGE_ID, PENDING_ACTIONS, PREVIEW_CHARS, RECEIPT_STATES, REQUEST_ID, SESSION_REF } from "./constants.js";
 import type { JournalRecord, RequestRecord } from "./model.js";
 import type { PendingAction } from "./constants.js";
 
@@ -15,6 +15,7 @@ export function journalOf(request: RequestRecord): JournalRecord {
     to: request.to,
     createdAt: request.createdAt,
     state: request.state,
+    ...(request.messageID === undefined ? {} : { messageID: request.messageID }),
     ...(request.pending === undefined ? {} : { pending: request.pending }),
     ...(request.uncertain === undefined ? {} : { uncertain: request.uncertain }),
     ...(request.admissionID === undefined ? {} : { admissionID: request.admissionID }),
@@ -61,6 +62,9 @@ export function parseJournal(key: string, value: unknown): JournalRecord | undef
   if (record.admissionID !== undefined && (typeof record.admissionID !== "string" || !record.admissionID.trim())) {
     return undefined;
   }
+  if (record.messageID !== undefined && (typeof record.messageID !== "string" || !MESSAGE_ID.test(record.messageID))) {
+    return undefined;
+  }
   const acknowledgedAt = record.acknowledgedAt === undefined ? undefined : journalTime(record.acknowledgedAt);
   const repliedAt = record.repliedAt === undefined ? undefined : journalTime(record.repliedAt);
   const cancelRequestedAt =
@@ -89,6 +93,7 @@ export function parseJournal(key: string, value: unknown): JournalRecord | undef
     to: record.to,
     createdAt,
     state: record.state as JournalRecord["state"],
+    ...(record.messageID === undefined ? {} : { messageID: record.messageID as string }),
     ...(record.pending === undefined ? {} : { pending: journalAction(record.pending) as PendingAction }),
     ...(record.uncertain === undefined
       ? {}
@@ -115,6 +120,7 @@ export function recover(record: JournalRecord): RequestRecord {
     attachments: [],
     createdAt: record.createdAt,
     state: interrupted ? "uncertain" : record.state,
+    ...(record.messageID === undefined ? {} : { messageID: record.messageID }),
     ...(record.admissionID === undefined ? {} : { admissionID: record.admissionID }),
     ...(record.acknowledgedAt === undefined ? {} : { acknowledgedAt: record.acknowledgedAt }),
     ...(record.repliedAt === undefined ? {} : { repliedAt: record.repliedAt }),

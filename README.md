@@ -8,12 +8,13 @@ It is an independent implementation, not a Pi extension or a compatible Pi broke
 ## Requirements
 
 - OpenCode V2. The package is built against `@opencode/plugin` 2.2.7 and its isolated runtime smoke test passed on OpenCode 2.3.2.
+- Automatic guidance for recipients of asks needs OpenCode 2.3.0 or later, which exposes message metadata to the plugin's context hook.
 - Both sessions must use the same OpenCode server.
 - Node.js 24 and npm are needed only for the documented development checks.
 
 OpenCode already provides session discovery and durable prompt queues.
 This plugin uses those APIs instead of running a separate broker.
-The roster contains saved, non-archived sessions, not only open terminals or sessions with this plugin loaded.
+Agent discovery defaults to sessions open in a connected terminal. The manual picker can still show saved sessions.
 
 ## Install
 
@@ -33,7 +34,8 @@ For one project, add it to the existing `plugins` array in that project's `openc
 ```
 
 Keep all existing configuration entries.
-One package entry loads both the server part and the terminal UI part; no separate TUI package entry is needed.
+One package entry loads both the server and terminal UI parts in the standard OpenCode TUI and native preview clients with TypeScript plugin support.
+Session Comms does not require changes to `AGENTS.md`.
 OpenCode watches configuration changes. Use `/reload` if the plugin does not appear.
 
 ## Use in the terminal UI
@@ -52,29 +54,30 @@ The plugin registers the `session_comms` tool:
 ```js
 session_comms({ action: "list" })
 session_comms({ action: "list-cwd" })
-session_comms({ action: "list", connectedOnly: true })
+session_comms({ action: "list", connectedOnly: false }) // Include saved sessions, not just connected peers.
 session_comms({ action: "status" })
 session_comms({ action: "pending" })
-session_comms({ action: "send", to: "ses_TARGET", text: "Please check src/auth.ts." })
-session_comms({ action: "ask", to: "researcher", text: "Which retry policy applies?", timeoutMs: 120000 })
+session_comms({ action: "send", to: "ses_0123456789ABCDEFGHIJKLMNOP", text: "FYI: The config moved." })
+session_comms({ action: "ask", to: "ses_0123456789ABCDEFGHIJKLMNOP", text: "Which retry policy applies?", timeoutMs: 120000 })
 session_comms({ action: "reply", replyTo: "REQUEST_ID", text: "Retry idempotent operations only." })
 session_comms({ action: "acknowledge", replyTo: "REQUEST_ID" })
 session_comms({ action: "cancel", replyTo: "REQUEST_ID" })
 session_comms({
   action: "handover",
-  to: "executor",
+  to: "ses_0123456789ABCDEFGHIJKLMNOP",
   summary: "The null case fails. No source files changed.",
   task: "Add a focused regression test."
 })
 ```
 
-Targets accept a full session ID, a unique ID prefix, an exact session title, or an alias.
-Use an ID or alias when a session title contains spaces or is duplicated.
-Ambiguous targets, self-send, and archived recipients fail without delivery.
+Use a full session ID from the connected roster for agent `send`, `ask`, and `handover`.
+If the target is no longer connected, the agent tool does not queue the message or fall back to history.
+To deliberately contact a closed session, choose it in the manual picker. Doing so can wake it. The agent tool does not offer an offline override.
+Self-send and archived recipients fail without delivery. The RPC still accepts a unique ID prefix, exact title, or alias and rejects ambiguous matches.
 
 The optional `directory` field filters `list` and constrains target selection for `send`, `ask`, and `handover`.
 Do not supply `directory` to `reply` or `status`; those actions do not support that filter.
-Replies require the original request ID through `replyTo`, not a guessed sender.
+Use `ask` when you need an answer and `send` for one-way messages. The plugin guides recipients of verified asks to call `reply` with the original request ID in `replyTo`. Ordinary chat output is not a correlated reply.
 
 ## Threaded coordination
 
@@ -101,7 +104,7 @@ If durable storage fails after queue admission, the action reports that partial 
 ```js
 session_comms({
   action: "send",
-  to: "researcher",
+  to: "ses_0123456789ABCDEFGHIJKLMNOP",
   text: "Check this case.",
   attachments: [{ type: "snippet", name: "example.ts", text: "validate(null)" }]
 })
@@ -132,16 +135,16 @@ It remains until explicitly cleared, replaced, or removed by retention of the 20
 
 ## Live presence
 
-`list` and `list-cwd` accept `connectedOnly: true` to hide sessions without an active presence lease.
-The server accepts presence leases through the RPC `register`, `heartbeat`, and `unregister` methods.
+The terminal UI reports open session tabs automatically, including background tabs. With tabs disabled it reports the displayed session.
+The client checks for tab changes every five seconds and attempts to unregister on clean shutdown. A just-closed session can still appear until the next update.
+The server accepts presence leases through the RPC `register`, `heartbeat`, and `unregister` methods. RPC roster callers can opt in to filtering with `connectedOnly: true`.
 Presence heartbeats are expected every 15 seconds and expire after 45 seconds without a successful refresh.
-The server stores at most 256 instance registrations in shared plugin storage.
+The registry is sized for 256 live clients, with up to 64 tab IDs per client.
 
-The npm package does not currently include a native presence client, so `connectedOnly` is useful only when a compatible external client registers presence.
-A source checkout contains an experimental Linux x86-64 native component under `native/`; it is not part of the published npm artifact and is not required for messaging.
+The TypeScript TUI part does not require the legacy Rust shared library in `native/`.
 
 Presence is advisory. Instance IDs do not authenticate individual clients or authorize session operations.
-Leases can survive plugin reload until expiry. Concurrent storage updates can temporarily lose a registration because the storage API provides no compare-and-swap operation; the next successful heartbeat restores missing presence.
+Each client writes its own lease. The TUI numbers updates so a delayed heartbeat cannot overwrite a newer snapshot while its revision is retained.
 
 ## RPC contract
 

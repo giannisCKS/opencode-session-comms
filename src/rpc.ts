@@ -14,6 +14,7 @@ export const MAX_ACTIVITY_CHARS = 160;
 export const MAX_ACTIVITIES = 200;
 export const PRESENCE_LEASE_MS = 45_000;
 export const MAX_PRESENCE_INSTANCES = 256;
+export const MAX_PRESENCE_SESSIONS = 64;
 
 export type AttachmentKind = "snippet" | "context";
 export type Attachment = {
@@ -135,13 +136,17 @@ export type HandoverInput = {
 export type HandoverOutput = { readonly receipt: Receipt; readonly admission: "queued" };
 export type PresenceInput = {
   readonly instanceID: string;
+  /** Optional monotonic client revision. Older callers omit it. */
+  readonly revision?: number;
   readonly sessionID?: string;
+  /** Complete open-tab snapshot for this client. Omitted by legacy clients. */
+  readonly sessionIDs?: ReadonlyArray<string>;
 };
 export type PresenceOutput = {
   readonly instanceID: string;
   readonly sessionID: string | null;
 };
-export type UnregisterInput = { readonly instanceID: string };
+export type UnregisterInput = Pick<PresenceInput, "instanceID" | "revision">;
 
 const AttachmentSchema = Schema.Struct({
   type: Schema.Literals(["snippet", "context"]),
@@ -198,13 +203,20 @@ const SendInputSchema = Schema.Struct({
 });
 const PresenceInputSchema = Schema.Struct({
   instanceID: Schema.String,
+  revision: Schema.optionalKey(Schema.Number),
   sessionID: Schema.optionalKey(Schema.String),
+  sessionIDs: Schema.optionalKey(
+    Schema.Array(Schema.String).check(Schema.isMaxLength(MAX_PRESENCE_SESSIONS)),
+  ),
 });
 const PresenceOutputSchema = Schema.Struct({
   instanceID: Schema.String,
   sessionID: Schema.NullOr(Schema.String),
 });
-const InstanceInputSchema = Schema.Struct({ instanceID: Schema.String });
+const InstanceInputSchema = Schema.Struct({
+  instanceID: Schema.String,
+  revision: Schema.optionalKey(Schema.Number),
+});
 
 /**
  * Portable RPC contract shared by the server plugin and terminal picker.

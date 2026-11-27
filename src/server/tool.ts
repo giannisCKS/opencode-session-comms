@@ -59,7 +59,7 @@ export async function runToolAction(
 
   switch (action as Action) {
     case "list": {
-      const sessions = (await service.list(directory, undefined, connectedOnly)).filter(
+      const sessions = (await service.list(directory, undefined, connectedOnly ?? true)).filter(
         (session) => session.id !== sessionID,
       );
       return formatSessionList(sessions, aliases, await service.activities());
@@ -67,7 +67,7 @@ export async function runToolAction(
     case "list-cwd": {
       if (directory) throw new SessionCommsError("list-cwd does not accept directory. Use list with directory.");
       const sessions = (
-        await service.list(await currentDirectory(ctx, sessionID), undefined, connectedOnly)
+        await service.list(await currentDirectory(ctx, sessionID), undefined, connectedOnly ?? true)
       ).filter((session) => session.id !== sessionID);
       return formatSessionList(sessions, aliases, await service.activities());
     }

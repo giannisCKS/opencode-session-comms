@@ -13,6 +13,11 @@ import {
   sanitizePeerText,
 } from "../dist/tui/display.js";
 import { resolveActiveSession } from "../dist/tui/session.js";
+import {
+  createPresencePublisher,
+  presenceSnapshot,
+} from "../dist/tui/presence.js";
+import tuiPlugin from "../dist/tui/index.js";
 
 const SELF = "ses_self";
 const PEER = "ses_peer";
@@ -621,4 +626,223 @@ test("active session comes from route, then panel, then active tab", () => {
     resolveActiveSession(source({ type: "session", sessionID: "  " }, undefined, [])),
     undefined,
   );
+});
+
+test("presence snapshot is authoritative with tabs and falls back to the route without them", () => {
+  const source = (enabled, active, tabs) => ({
+    tabsEnabled: () => enabled,
+    tabs: () => tabs,
+    activeSession: () => active,
+  });
+
+  // Tabs enabled: the snapshot is authoritative even when the displayed route differs.
+  assert.deepEqual(
+    presenceSnapshot(
+      source(
+        true,
+        "ses_route",
+        [
+          { sessionID: " ses_b " },
+          { sessionID: "ses_a" },
+          { sessionID: "ses_b" },
+          { sessionID: "   " },
+        ],
+      ),
+    ),
+    { sessionIDs: ["ses_b", "ses_a"] },
+  );
+
+  // Tabs enabled and empty: an empty snapshot wins; the route is not synthesized.
+  const enabledEmpty = presenceSnapshot({
+    tabsEnabled: () => true,
+    tabs: () => [],
+    activeSession: () => {
+      throw new Error("route must not be read when tabs are enabled");
+    },
+  });
+  assert.deepEqual(enabledEmpty, { sessionIDs: [] });
+
+  assert.deepEqual(
+    presenceSnapshot(
+      source(true, "ses_route", [{ sessionID: "ses_a" }, { sessionID: "ses_b" }, { sessionID: "ses_c" }]),
+      2,
+    ),
+    { sessionIDs: ["ses_a", "ses_b"] },
+  );
+
+  // Tabs disabled: the current route is the fallback and tabs are never read.
+  const noTabs = presenceSnapshot({
+    tabsEnabled: () => false,
+    tabs: () => {
+      throw new Error("tabs must not be read when disabled");
+    },
+    activeSession: () => "ses_route",
+  });
+  assert.deepEqual(noTabs, { sessionID: "ses_route" });
+  assert.deepEqual(presenceSnapshot(source(false, undefined, [])), {});
+});
+
+test("presence publisher replaces tabs, heartbeats, and unregisters on dispose", async () => {
+  const calls = [];
+  const requests = [];
+  const rpc = {
+    async register(input, request) {
+      calls.push(["register", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+    },
+    async heartbeat(input, request) {
+      calls.push(["heartbeat", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+    },
+    async unregister(input, request) {
+      calls.push(["unregister", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: null };
+    },
+  };
+  let now = 1000;
+  let tabs = [{ sessionID: "ses_a" }];
+  const publisher = createPresencePublisher({
+    rpc,
+    source: {
+      tabsEnabled: () => true,
+      tabs: () => tabs,
+      activeSession: () => "ses_route",
+    },
+    instanceID: "tui-test",
+    intervalMs: 60_000,
+    heartbeatMs: 1000,
+    now: () => now,
+  });
+
+  publisher.start();
+  await publisher.publish();
+  assert.deepEqual(calls, [
+    ["register", { instanceID: "tui-test", revision: 1, sessionIDs: ["ses_a"] }],
+  ]);
+
+  await publisher.publish();
+  assert.equal(calls.length, 1, "unchanged snapshot before the heartbeat is not resent");
+
+  tabs = [{ sessionID: "ses_a" }, { sessionID: "ses_b" }];
+  await publisher.publish();
+  assert.deepEqual(calls.at(-1), [
+    "register",
+    { instanceID: "tui-test", revision: 2, sessionIDs: ["ses_a", "ses_b"] },
+  ]);
+
+  now += 1000;
+  await publisher.publish();
+  assert.deepEqual(calls.at(-1), [
+    "heartbeat",
+    { instanceID: "tui-test", revision: 3, sessionIDs: ["ses_a", "ses_b"] },
+  ]);
+
+  tabs = [];
+  await publisher.publish();
+  assert.deepEqual(calls.at(-1), [
+    "register",
+    { instanceID: "tui-test", revision: 4, sessionIDs: [] },
+  ]);
+
+  await publisher.dispose();
+  assert.deepEqual(calls.at(-1), ["unregister", { instanceID: "tui-test", revision: 5 }]);
+  assert.ok(requests.every((request) => request.signal instanceof AbortSignal));
+  await publisher.dispose();
+  assert.equal(calls.filter(([name]) => name === "unregister").length, 1);
+});
+
+test("presence publisher tolerates a throwing tab snapshot and retries", async () => {
+  const calls = [];
+  let broken = true;
+  const publisher = createPresencePublisher({
+    rpc: {
+      async register(input) {
+        calls.push(["register", input]);
+        return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+      },
+      async heartbeat(input) {
+        calls.push(["heartbeat", input]);
+        return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+      },
+      async unregister(input) {
+        calls.push(["unregister", input]);
+        return { instanceID: input.instanceID, sessionID: null };
+      },
+    },
+    source: {
+      tabsEnabled: () => {
+        if (broken) throw new Error("native tabs accessor unavailable");
+        return false;
+      },
+      tabs: () => [],
+      activeSession: () => SELF,
+    },
+    instanceID: "tui-broken",
+    intervalMs: 60_000,
+    heartbeatMs: 1000,
+    now: () => 1000,
+  });
+
+  await publisher.publish();
+  assert.equal(calls.length, 0);
+
+  broken = false;
+  await publisher.publish();
+  assert.deepEqual(calls, [
+    ["register", { instanceID: "tui-broken", revision: 1, sessionID: SELF }],
+  ]);
+  await publisher.dispose();
+});
+
+test("TUI setup publishes a presence lease and unregisters on dispose", async () => {
+  const calls = [];
+  const requests = [];
+  const rpc = {
+    async register(input, request) {
+      calls.push(["register", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+    },
+    async heartbeat(input, request) {
+      calls.push(["heartbeat", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+    },
+    async unregister(input, request) {
+      calls.push(["unregister", input]);
+      requests.push(request);
+      return { instanceID: input.instanceID, sessionID: null };
+    },
+  };
+  const dispose = tuiPlugin.setup({
+    options: {},
+    client: { rpc: () => rpc },
+    ui: {
+      router: { current: () => ({ type: "session", sessionID: SELF }) },
+      panel: { current: () => undefined },
+      tabs: { enabled: () => false, list: () => [] },
+      format: { path: (value) => value },
+      dialog: {},
+      toast: { show() {} },
+    },
+    keymap: { layer() {} },
+  });
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][0], "register");
+  assert.match(calls[0][1].instanceID, /^tui-/);
+  assert.deepEqual(
+    { revision: calls[0][1].revision, sessionID: calls[0][1].sessionID, sessionIDs: calls[0][1].sessionIDs },
+    { revision: 1, sessionID: SELF, sessionIDs: undefined },
+  );
+
+  await dispose();
+  assert.deepEqual(calls.at(-1), [
+    "unregister",
+    { instanceID: calls[0][1].instanceID, revision: 2 },
+  ]);
+  assert.ok(requests.every((request) => request.signal instanceof AbortSignal));
 });
