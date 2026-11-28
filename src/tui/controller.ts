@@ -20,6 +20,7 @@ import type {
 import { askFlow, handoverFlow, messageFlow } from "./controller-compose.js";
 import { createHost } from "./controller-host.js";
 import { cancelOutgoingFlow, inboxFlow, receiptsFlow } from "./controller-inbox.js";
+import type { ReplyImageResult } from "./reply-clipboard.js";
 import { chooseAction, pickPeer } from "./controller-picker.js";
 
 export type ToastVariant = "info" | "success" | "warning" | "error";
@@ -91,11 +92,19 @@ export interface SessionCommsControllerDeps {
   readonly formatPath?: (value: string) => string;
   /** Optional ask wait bound. Invalid values fall back to the shared default. */
   readonly askTimeoutMs?: number;
+  /** Test seam for the host clipboard; production uses the OpenTUI host module. */
+  readonly readClipboardImage?: (options: {
+    readonly signal?: AbortSignal;
+  }) => Promise<ReplyImageResult>;
 }
 
 export interface SessionCommsController {
   /** Opens the picker: message, ask, handover, incoming requests, or receipts. */
   open(): Promise<void>;
+  /** True while a reply prompt can accept one image. */
+  replyImageActive(): boolean;
+  /** Reads one clipboard image for the open reply. Returns false when no reply is open. */
+  attachReplyImage(): Promise<boolean>;
   /** Stops the local ask wait. Returns false when no ask is waiting. */
   stopWaiting(): boolean;
   dispose(): void;
@@ -151,6 +160,8 @@ export function createController(deps: SessionCommsControllerDeps): SessionComms
 
   return {
     open: () => host.guard(open),
+    replyImageActive: () => host.replyImageActive(),
+    attachReplyImage: () => host.attachReplyImage(),
     stopWaiting: () => host.stopWaiting(),
     dispose: () => host.dispose(),
   };

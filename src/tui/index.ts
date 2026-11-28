@@ -52,6 +52,18 @@ export default {
           run: () => controller.open(),
         },
         {
+          // Only handles keys while a reply prompt owns the action.
+          id: "session-comms.reply-image",
+          title: "Attach clipboard image to reply",
+          description: "Reads one image from the clipboard for the open Session Comms reply.",
+          group: "Session Comms",
+          bind: "alt+v",
+          run: () => {
+            if (!controller.replyImageActive()) return false;
+            void controller.attachReplyImage();
+          },
+        },
+        {
           // Returns false when idle so unrelated Escape bindings keep working.
           id: "session-comms.stop-wait",
           title: "Stop waiting for a Session Comms reply",
@@ -62,7 +74,11 @@ export default {
           },
         },
       ],
-      bindings: ["session-comms.open", "session-comms.stop-wait"],
+      bindings: [
+        "session-comms.open",
+        "session-comms.reply-image",
+        "session-comms.stop-wait",
+      ],
     }));
 
     // Start only after the keymap layer registers, so a setup failure leaves no lease.

@@ -1,5 +1,6 @@
 import type { SessionCommsControllerDeps, ToastVariant } from "./controller.js";
 import { describeError, isPermissionError } from "./display.js";
+import { readClipboardImage, type ReplyImage } from "./reply-clipboard.js";
 
 export const TITLE = "Session Comms";
 
@@ -9,6 +10,21 @@ export type TextRequest = {
   readonly placeholder: string;
   readonly max: number;
   readonly required: boolean;
+};
+
+export type ReplyImageCapture = {
+  state: "open" | "closed" | "disposed";
+  image: ReplyImage | undefined;
+  pending: Promise<void> | undefined;
+  abort: AbortController | undefined;
+  /** False when the reply already has a fixed image, so the clipboard stays off. */
+  acceptClipboard: boolean;
+};
+
+export type ReplyImageCaptureResult = {
+  readonly image: ReplyImage | undefined;
+  readonly discardedPending: boolean;
+  readonly disposed: boolean;
 };
 
 /**
@@ -22,7 +38,12 @@ export type ControllerHost = {
   fail(error: unknown): void;
   guard(run: () => Promise<void>): Promise<void>;
   activeSession(): string | undefined;
+  isDisposed(): boolean;
   readText(options: TextRequest): Promise<string | undefined>;
+  replyImageActive(): boolean;
+  beginReplyImageCapture(acceptClipboard?: boolean): ReplyImageCapture;
+  attachReplyImage(): Promise<boolean>;
+  endReplyImageCapture(capture: ReplyImageCapture): Promise<ReplyImageCaptureResult>;
   beginAsk(): AbortController;
   endAsk(controller: AbortController): void;
   stopWaiting(): boolean;
@@ -36,6 +57,7 @@ export function createHost(
   let running = false;
   let disposed = false;
   let waiting: AbortController | null = null;
+  let replyImage: ReplyImageCapture | null = null;
 
   function notify(message: string, variant: ToastVariant = "info"): void {
     if (disposed) return;
@@ -69,6 +91,10 @@ export function createHost(
     return undefined;
   }
 
+  function isDisposed(): boolean {
+    return disposed;
+  }
+
   async function readText(options: TextRequest): Promise<string | undefined> {
     const value = await deps.dialog.prompt({
       title: options.title,
@@ -93,6 +119,104 @@ export function createHost(
       return undefined;
     }
     return text;
+  }
+
+  function replyImageActive(): boolean {
+    return replyImage !== null && replyImage.state === "open";
+  }
+
+  function beginReplyImageCapture(acceptClipboard = true): ReplyImageCapture {
+    if (replyImage) {
+      replyImage.state = "closed";
+      replyImage.abort?.abort();
+    }
+    const capture: ReplyImageCapture = {
+      state: "open",
+      image: undefined,
+      pending: undefined,
+      abort: undefined,
+      acceptClipboard,
+    };
+    replyImage = capture;
+    return capture;
+  }
+
+  async function attachReplyImage(): Promise<boolean> {
+    const capture = replyImage;
+    if (!capture || capture.state !== "open") return false;
+    if (!capture.acceptClipboard) {
+      notify(
+        "This reply already uses the image from the request, so the clipboard is not read.",
+        "info",
+      );
+      return true;
+    }
+    if (capture.pending) {
+      notify("An image is still being read. Wait for it to finish, then submit the reply.", "info");
+      return true;
+    }
+    if (capture.image) {
+      notify("One image is already attached. Finish or cancel this reply to choose another.", "warning");
+      return true;
+    }
+
+    const abort = new AbortController();
+    capture.abort = abort;
+    let task: Promise<void>;
+    task = (async () => {
+      const result = await (deps.readClipboardImage ?? readClipboardImage)({
+        signal: abort.signal,
+      });
+      // End/cancel/dispose detaches the capture; late results are discarded.
+      if (capture.state !== "open") return;
+      // Settle before showing feedback: the user can submit as soon as it appears.
+      capture.pending = undefined;
+      capture.abort = undefined;
+      if (result.status === "attached") {
+        capture.image = result.image;
+        notify("Image attached. It is sent only when you submit the reply.", "success");
+        return;
+      }
+      notify(
+        result.message,
+        result.status === "unavailable" || result.status === "unsupported" ? "warning" : "error",
+      );
+    })()
+      .catch(() => {
+        if (capture.state !== "open") return;
+        capture.pending = undefined;
+        capture.abort = undefined;
+        notify(
+          "Image was not attached. Nothing was sent yet. Send the reply as text or try again.",
+          "error",
+        );
+      })
+      .finally(() => {
+        if (capture.pending === task) {
+          capture.pending = undefined;
+          capture.abort = undefined;
+        }
+      });
+    capture.pending = task;
+    await task;
+    return true;
+  }
+
+  async function endReplyImageCapture(
+    capture: ReplyImageCapture,
+  ): Promise<ReplyImageCaptureResult> {
+    const disposed = capture.state === "disposed";
+    const pending = capture.pending;
+    // Detach without waiting: a host clipboard read that ignores abort must
+    // not hold the dialog open, and its late result must not be attached.
+    capture.pending = undefined;
+    capture.abort?.abort();
+    capture.abort = undefined;
+    if (!disposed) capture.state = "closed";
+    if (replyImage === capture) replyImage = null;
+    const image = disposed ? undefined : capture.image;
+    capture.image = undefined;
+    return { image, discardedPending: pending !== undefined, disposed };
   }
 
   function beginAsk(): AbortController {
@@ -120,6 +244,14 @@ export function createHost(
       waiting = null;
       controller.abort();
     }
+    if (replyImage) {
+      const capture = replyImage;
+      replyImage = null;
+      capture.state = "disposed";
+      capture.image = undefined;
+      capture.pending = undefined;
+      capture.abort?.abort();
+    }
   }
 
   return {
@@ -129,7 +261,12 @@ export function createHost(
     fail,
     guard,
     activeSession,
+    isDisposed,
     readText,
+    replyImageActive,
+    beginReplyImageCapture,
+    attachReplyImage,
+    endReplyImageCapture,
     beginAsk,
     endAsk,
     stopWaiting,

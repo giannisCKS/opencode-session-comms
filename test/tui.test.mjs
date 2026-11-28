@@ -3,9 +3,11 @@ import test from "node:test";
 import {
   DEFAULT_ASK_TIMEOUT_MS,
   MAX_ASK_TIMEOUT_MS,
+  MAX_REPLY_IMAGE_BYTES,
   MAX_TEXT_CHARS,
 } from "../dist/rpc.js";
 import { createController, resolveAskTimeout } from "../dist/tui/controller.js";
+import { readClipboardImage } from "../dist/tui/reply-clipboard.js";
 import {
   describeError,
   peerTitle,
@@ -144,9 +146,13 @@ function makeHarness(options = {}) {
     rpc,
     dialog,
     toast,
-    activeSession: () => activeSession,
+    activeSession: () =>
+      typeof activeSession === "function" ? activeSession() : activeSession,
     ...(options.formatPath === undefined ? {} : { formatPath: options.formatPath }),
     ...(options.askTimeoutMs === undefined ? {} : { askTimeoutMs: options.askTimeoutMs }),
+    ...(options.readClipboardImage === undefined
+      ? {}
+      : { readClipboardImage: options.readClipboardImage }),
   });
 
   return {
@@ -466,6 +472,738 @@ test("inbox reply reports whether it reached a waiting ask", async () => {
     text: "here is the answer",
   });
   assert.match(harness.toasts.at(-1).message, /handed to the waiting ask/);
+});
+
+function attachedImage(dataUrl = "data:image/png;base64,iVBORw==") {
+  return {
+    status: "attached",
+    image: { dataUrl, mime: "image/png", bytes: 4 },
+  };
+}
+
+function stagedImage(requestId, overrides = {}) {
+  return {
+    requestId,
+    token: `tok_${requestId}`,
+    messageID: "msg_original0001",
+    imageIndex: 2,
+    mime: "image/png",
+    ...overrides,
+  };
+}
+
+test("reply attaches one clipboard image and sends an image-only reply", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image001", kind: "ask" })] },
+    readClipboardImage: async () => attachedImage(),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image001", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    assert.equal(await harness.controller.attachReplyImage(), true);
+    return "   ";
+  };
+
+  await harness.controller.open();
+
+  assert.match(harness.dialog.prompts[0].description, /Alt\+V/);
+  assert.deepEqual(harness.callsOf("reply")[0][1], {
+    sessionID: SELF,
+    replyTo: "req_image001",
+    text: "",
+    image: "data:image/png;base64,iVBORw==",
+  });
+  assert.match(harness.toasts.at(-2).message, /Image attached/);
+  assert.match(harness.toasts.at(-1).message, /Reply queued as a message/);
+});
+
+test("reply sends text and one clipboard image together", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image002", kind: "ask" })] },
+    readClipboardImage: async () => attachedImage(),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image002", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    return "  see the screenshot  ";
+  };
+
+  await harness.controller.open();
+
+  assert.deepEqual(harness.callsOf("reply")[0][1], {
+    sessionID: SELF,
+    replyTo: "req_image002",
+    text: "see the screenshot",
+    image: "data:image/png;base64,iVBORw==",
+  });
+});
+
+test("unavailable clipboard keeps text-only reply and explains the failure", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image003", kind: "ask" })] },
+    readClipboardImage: async () => ({
+      status: "unavailable",
+      message: "Image attach is unavailable in this TUI. Send the reply as text. Nothing was attached.",
+    }),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image003", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    return "text only";
+  };
+
+  await harness.controller.open();
+
+  assert.deepEqual(harness.callsOf("reply")[0][1], {
+    sessionID: SELF,
+    replyTo: "req_image003",
+    text: "text only",
+  });
+  const warning = harness.toasts.find((toast) => /unavailable/.test(toast.message));
+  assert.equal(warning.variant, "warning");
+  assert.match(warning.message, /Send the reply as text/);
+});
+
+test("one image only: a second capture is ignored", async () => {
+  let reads = 0;
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image004", kind: "ask" })] },
+    readClipboardImage: async () => {
+      reads += 1;
+      return attachedImage();
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image004", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    await harness.controller.attachReplyImage();
+    return "";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(reads, 1);
+  assert.match(harness.toasts.at(-2).message, /One image is already attached/);
+  assert.equal(harness.callsOf("reply")[0][1].image, "data:image/png;base64,iVBORw==");
+});
+
+test("cancelled reply discards an attached image", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image005", kind: "ask" })] },
+    readClipboardImage: async () => attachedImage(),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image005", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    return undefined;
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("closing while capture is pending sends nothing and discards the result", async () => {
+  let release;
+  let started;
+  const readStarted = new Promise((resolve) => {
+    started = resolve;
+  });
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image006", kind: "ask" })] },
+    readClipboardImage: () => {
+      started();
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image006", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    void harness.controller.attachReplyImage();
+    return "text with unfinished image";
+  };
+
+  const run = harness.controller.open();
+  await readStarted;
+  await Promise.race([
+    run,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("endReplyImageCapture waited for the clipboard")), 100),
+    ),
+  ]);
+
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.toasts.at(-1).message, /still running when the reply closed/);
+  assert.match(harness.toasts.at(-1).message, /Nothing was sent/);
+
+  release(attachedImage());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!harness.toasts.some((toast) => /Image attached/.test(toast.message)));
+});
+
+test("clipboard result arriving after close is stale and never attached", async () => {
+  let release;
+  let started;
+  const readStarted = new Promise((resolve) => {
+    started = resolve;
+  });
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image007", kind: "ask" })] },
+    readClipboardImage: () => {
+      started();
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image007", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    void harness.controller.attachReplyImage();
+    return undefined;
+  };
+
+  const run = harness.controller.open();
+  await readStarted;
+  await run;
+
+  assert.equal(harness.callsOf("reply").length, 0);
+  release(attachedImage());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!harness.toasts.some((toast) => /Image attached/.test(toast.message)));
+});
+
+test("reply image action is inert outside an open reply", async () => {
+  const harness = makeHarness();
+  assert.equal(harness.controller.replyImageActive(), false);
+  assert.equal(await harness.controller.attachReplyImage(), false);
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("disposed TUI discards a captured image and does not send later", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image009", kind: "ask" })] },
+    readClipboardImage: async () => attachedImage(),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image009", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    harness.controller.dispose();
+    return "text after dispose";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("session switch while reply is open discards the image and sends nothing", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image010", kind: "ask" })] },
+    readClipboardImage: async () => attachedImage(),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image010", "reply");
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    await harness.controller.attachReplyImage();
+    harness.setActiveSession("ses_other");
+    return "text after switch";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.toasts.at(-1).message, /active session changed/);
+  assert.match(harness.toasts.at(-1).message, /Nothing was sent/);
+});
+
+test("empty reply without an image is rejected", async () => {
+  const harness = makeHarness({
+    pending: { outgoing: [], incoming: [receipt({ requestId: "req_image008", kind: "ask" })] },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_image008", "reply");
+  harness.dialog.promptResponses.push("   ");
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.dialog.alerts.at(-1).message, /required unless you attach one image/);
+  assert.match(harness.dialog.alerts.at(-1).message, /Nothing was sent/);
+});
+
+test("staged image reply confirms the exact request, source, and recipient", async () => {
+  const longSelf = `ses_${"a".repeat(60)}`;
+  const longPeer = `ses_peer_${"b".repeat(50)}`;
+  let reads = 0;
+  const harness = makeHarness({
+    activeSession: longSelf,
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage001", kind: "ask", from: longPeer, to: longSelf })],
+      stagedImages: [
+        stagedImage("req_stage001", {
+          messageID: "msg_source0001",
+          imageIndex: 2,
+          mime: "image/jpeg",
+          fileName: "diagram\n1.png",
+          sourceText: "fix the \u001b[31m header",
+        }),
+        stagedImage("req_other999", { token: "tok_other" }),
+      ],
+    },
+    readClipboardImage: async () => {
+      reads += 1;
+      return attachedImage();
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage001", "reply");
+  harness.dialog.confirmResponses.push(true);
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    assert.equal(await harness.controller.attachReplyImage(), true);
+    return "  see the image  ";
+  };
+
+  await harness.controller.open();
+
+  const confirmation = harness.dialog.confirms[0];
+  assert.equal(confirmation.title, "Reply with image");
+  assert.ok(confirmation.message.includes(`Recipient: ${longPeer}`));
+  assert.ok(!confirmation.message.includes(`Recipient: ${longSelf}`));
+  assert.ok(confirmation.message.includes("Original request: req_stage001"));
+  assert.match(confirmation.message, /attachment 2 of message msg_source0001 \(image\/jpeg\)/);
+  assert.ok(confirmation.message.includes("Image label: diagram 1.png"));
+  assert.ok(confirmation.message.includes("Prompt excerpt: fix the [31m header"));
+  assert.ok(!confirmation.message.includes("\u001b"));
+  assert.doesNotMatch(confirmation.message, /msg_original0001/);
+  assert.equal(confirmation.label.confirm, "Attach image");
+  assert.equal(confirmation.label.cancel, "Skip staged image");
+
+  assert.equal(reads, 0);
+  assert.ok(
+    harness.toasts.some((toast) => /uses the image from the request/.test(toast.message)),
+  );
+  assert.match(harness.dialog.prompts[0].description, /Clipboard attach is off/);
+  assert.doesNotMatch(harness.dialog.prompts[0].description, /Alt\+V/);
+
+  const reply = harness.callsOf("reply")[0][1];
+  assert.deepEqual(reply, {
+    sessionID: longSelf,
+    replyTo: "req_stage001",
+    text: "see the image",
+    stagedImageToken: "tok_req_stage001",
+  });
+  assert.ok(!Object.hasOwn(reply, "image"));
+  assert.match(harness.toasts.at(-1).message, /Reply queued as a message/);
+});
+
+test("staged image reply can send the image without text", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage002", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage002")],
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage002", "reply");
+  harness.dialog.confirmResponses.push(true);
+  harness.dialog.promptResponses.push("");
+
+  await harness.controller.open();
+
+  assert.equal(
+    harness.dialog.confirms[0].message.includes("Image label: only image in your current prompt"),
+    true,
+  );
+  assert.deepEqual(harness.callsOf("reply")[0][1], {
+    sessionID: SELF,
+    replyTo: "req_stage002",
+    text: "",
+    stagedImageToken: "tok_req_stage002",
+  });
+});
+
+test("declining the staged image keeps a normal reply without it", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage003", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage003")],
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage003", "reply");
+  harness.dialog.confirmResponses.push(false);
+  harness.dialog.promptResponses.push("just text");
+
+  await harness.controller.open();
+
+  assert.equal(harness.dialog.confirms.length, 1);
+  assert.match(harness.dialog.prompts[0].description, /Alt\+V/);
+  const reply = harness.callsOf("reply")[0][1];
+  assert.deepEqual(reply, {
+    sessionID: SELF,
+    replyTo: "req_stage003",
+    text: "just text",
+  });
+  assert.ok(!Object.hasOwn(reply, "stagedImageToken"));
+});
+
+test("dismissing the staged image confirmation sends nothing", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage004", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage004")],
+    },
+  });
+  harness.dialog.confirm = async (input) => {
+    harness.dialog.confirms.push(input);
+    return undefined;
+  };
+  harness.dialog.selectResponses.push("inbox", "req_stage004", "reply");
+
+  await harness.controller.open();
+
+  assert.equal(harness.dialog.prompts.length, 0);
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+function deferredConfirm(harness) {
+  let resolveConfirm;
+  let startedConfirm;
+  const started = new Promise((resolve) => {
+    startedConfirm = resolve;
+  });
+  harness.dialog.confirm = (input) => {
+    harness.dialog.confirms.push(input);
+    startedConfirm();
+    return new Promise((resolve) => {
+      resolveConfirm = resolve;
+    });
+  };
+  return { started, resolve: (value) => resolveConfirm(value) };
+}
+
+test("disposal while the staged image confirmation is pending sends nothing", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage009", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage009")],
+    },
+  });
+  const confirm = deferredConfirm(harness);
+  harness.dialog.selectResponses.push("inbox", "req_stage009", "reply");
+
+  const run = harness.controller.open();
+  await confirm.started;
+  harness.controller.dispose();
+  confirm.resolve(true);
+  await run;
+
+  assert.equal(harness.dialog.prompts.length, 0);
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("a skipped staged image confirmation after disposal starts no reply", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage011", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage011")],
+    },
+  });
+  const confirm = deferredConfirm(harness);
+  harness.dialog.selectResponses.push("inbox", "req_stage011", "reply");
+
+  const run = harness.controller.open();
+  await confirm.started;
+  harness.controller.dispose();
+  confirm.resolve(false);
+  await run;
+
+  assert.equal(harness.dialog.prompts.length, 0);
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("session switch while the staged image confirmation is pending sends nothing", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage010", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage010")],
+    },
+  });
+  const confirm = deferredConfirm(harness);
+  harness.dialog.selectResponses.push("inbox", "req_stage010", "reply");
+
+  const run = harness.controller.open();
+  await confirm.started;
+  harness.setActiveSession("ses_other");
+  confirm.resolve(true);
+  await run;
+
+  assert.equal(harness.dialog.prompts.length, 0);
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.toasts.at(-1).message, /active session changed/);
+});
+
+test("disposal after capture teardown blocks the fallback reply", async () => {
+  let disposeOnNextCheck = false;
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage012", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage012")],
+    },
+    // The final session check runs after the capture teardown snapshot.
+    activeSession: () => {
+      if (disposeOnNextCheck) harness.controller.dispose();
+      return SELF;
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage012", "reply");
+  harness.dialog.confirmResponses.push(false);
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    disposeOnNextCheck = true;
+    return "text after teardown";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.dialog.prompts.length, 1);
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("session switch while a staged image reply is open sends nothing", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage005", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage005")],
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage005", "reply");
+  harness.dialog.confirmResponses.push(true);
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    harness.setActiveSession("ses_other");
+    return "text after switch";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.toasts.at(-1).message, /active session changed/);
+  assert.match(harness.toasts.at(-1).message, /Nothing was sent/);
+});
+
+test("stale staged token fails the reply instead of falling back to text", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage006", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage006")],
+    },
+    failReply: new Error("staged image token expired"),
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage006", "reply");
+  harness.dialog.confirmResponses.push(true);
+  harness.dialog.promptResponses.push("text with a stale image");
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 1);
+  assert.equal(harness.callsOf("reply")[0][1].stagedImageToken, "tok_req_stage006");
+  assert.equal(harness.toasts.at(-1).variant, "error");
+  assert.match(harness.toasts.at(-1).message, /staged image token expired/);
+});
+
+test("more than one staged image for a request sends nothing", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage007", kind: "ask" })],
+      stagedImages: [
+        stagedImage("req_stage007", { token: "tok_first" }),
+        stagedImage("req_stage007", { token: "tok_second" }),
+      ],
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage007", "reply");
+
+  await harness.controller.open();
+
+  assert.equal(harness.dialog.confirms.length, 0);
+  assert.equal(harness.dialog.prompts.length, 0);
+  assert.equal(harness.callsOf("reply").length, 0);
+  assert.match(harness.dialog.alerts.at(-1).message, /more than one image is staged/i);
+});
+
+test("disposed TUI sends no staged image reply", async () => {
+  const harness = makeHarness({
+    pending: {
+      outgoing: [],
+      incoming: [receipt({ requestId: "req_stage008", kind: "ask" })],
+      stagedImages: [stagedImage("req_stage008")],
+    },
+  });
+  harness.dialog.selectResponses.push("inbox", "req_stage008", "reply");
+  harness.dialog.confirmResponses.push(true);
+  harness.dialog.prompt = async (input) => {
+    harness.dialog.prompts.push(input);
+    harness.controller.dispose();
+    return "text after dispose";
+  };
+
+  await harness.controller.open();
+
+  assert.equal(harness.callsOf("reply").length, 0);
+});
+
+test("reply to an ask with a queued image says where the image is", async () => {
+  const harness = makeHarness({
+    sessions: [rosterEntry(PEER)],
+    askImpl: async () => ({
+      requestId: "req_imageask",
+      status: "replied",
+      reply: { text: "", attachments: [], imageQueued: true },
+      receipt: receipt({ requestId: "req_imageask", kind: "ask", state: "replied" }),
+    }),
+  });
+  harness.dialog.selectResponses.push("ask", PEER);
+  harness.dialog.promptResponses.push("question");
+
+  await harness.controller.open();
+
+  const message = harness.dialog.alerts.at(-1).message;
+  assert.match(message, /image reply is queued in this session/);
+  assert.match(message, /not included in this dialog/);
+  assert.ok(!message.includes("base64"));
+});
+
+test("clipboard reader returns one validated data URL and disposes the host", async () => {
+  let disposed = false;
+  let maxReadBytes;
+  const result = await readClipboardImage({
+    loadCore: async () => ({
+      createHostClipboard(options) {
+        maxReadBytes = options?.maxReadBytes;
+        return {
+          async read(options) {
+            assert.deepEqual(options.preferredTypes, [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp",
+            ]);
+            return {
+              status: "read",
+              representation: {
+                mimeType: "image/png",
+                bytes: Uint8Array.from([0x89, 0x50, 0x4e, 0x47]),
+              },
+            };
+          },
+          async dispose() {
+            disposed = true;
+          },
+        };
+      },
+    }),
+  });
+
+  assert.equal(maxReadBytes, MAX_REPLY_IMAGE_BYTES);
+  assert.equal(result.status, "attached");
+  assert.deepEqual(result.image, {
+    dataUrl: "data:image/png;base64,iVBORw==",
+    mime: "image/png",
+    bytes: 4,
+  });
+  assert.equal(disposed, true);
+});
+
+test("clipboard reader rejects unsupported types and oversized images", async () => {
+  const unsupported = await readClipboardImage({
+    loadCore: async () => ({
+      createHostClipboard() {
+        return {
+          async read() {
+            return {
+              status: "read",
+              representation: {
+                mimeType: "image/svg+xml",
+                bytes: Uint8Array.from([1]),
+              },
+            };
+          },
+          async dispose() {},
+        };
+      },
+    }),
+  });
+  assert.equal(unsupported.status, "unsupported");
+  assert.match(unsupported.message, /PNG, JPEG, GIF, or WebP/);
+
+  const oversized = await readClipboardImage({
+    maxBytes: 3,
+    loadCore: async () => ({
+      createHostClipboard() {
+        return {
+          async read() {
+            return {
+              status: "read",
+              representation: {
+                mimeType: "image/png",
+                bytes: Uint8Array.from([1, 2, 3, 4]),
+              },
+            };
+          },
+          async dispose() {},
+        };
+      },
+    }),
+  });
+  assert.equal(oversized.status, "limit-exceeded");
+  assert.match(oversized.message, /reply limit/);
+
+  const failed = await readClipboardImage({
+    loadCore: async () => ({
+      createHostClipboard() {
+        return {
+          async read() {
+            return { status: "failed", error: new Error("native clipboard unavailable") };
+          },
+          async dispose() {},
+        };
+      },
+    }),
+  });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.message, /Clipboard image read failed/);
+});
+
+test("clipboard reader reports unavailable host modules without throwing", async () => {
+  const missing = await readClipboardImage({
+    loadCore: async () => {
+      throw new Error("module not found");
+    },
+  });
+  assert.equal(missing.status, "unavailable");
+  assert.match(missing.message, /Send the reply as text/);
+
+  const noFactory = await readClipboardImage({
+    loadCore: async () => ({}),
+  });
+  assert.equal(noFactory.status, "unavailable");
 });
 
 test("empty inbox does not open a request picker", async () => {
@@ -795,6 +1533,46 @@ test("presence publisher tolerates a throwing tab snapshot and retries", async (
     ["register", { instanceID: "tui-broken", revision: 1, sessionID: SELF }],
   ]);
   await publisher.dispose();
+});
+
+test("TUI registers one reply-image shortcut with no palette or slash entry", async () => {
+  let layer;
+  const rpc = {
+    async register(input) {
+      return { instanceID: input.instanceID, sessionID: input.sessionID ?? null };
+    },
+    async unregister() {
+      return { instanceID: "tui", sessionID: null };
+    },
+  };
+  const dispose = tuiPlugin.setup({
+    options: {},
+    client: { rpc: () => rpc },
+    ui: {
+      router: { current: () => ({ type: "session", sessionID: SELF }) },
+      panel: { current: () => undefined },
+      tabs: { enabled: () => false, list: () => [] },
+      format: { path: (value) => value },
+      dialog: {},
+      toast: { show() {} },
+    },
+    keymap: {
+      layer(factory) {
+        layer = factory;
+      },
+    },
+  });
+
+  assert.equal(typeof layer, "function");
+  const spec = layer();
+  const command = spec.commands.find((entry) => entry.id === "session-comms.reply-image");
+  assert.ok(command);
+  assert.equal(command.bind, "alt+v");
+  assert.equal(command.palette, undefined);
+  assert.equal(command.slash, undefined);
+  assert.ok(spec.bindings.includes("session-comms.reply-image"));
+  assert.equal(command.run(), false);
+  await dispose();
 });
 
 test("TUI setup publishes a presence lease and unregisters on dispose", async () => {

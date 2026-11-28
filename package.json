@@ -1,6 +1,6 @@
 {
   "name": "opencode-session-comms",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Session-to-session messaging and coordination for OpenCode V2",
   "type": "module",
   "main": "./dist/index.js",
@@ -21,6 +21,7 @@
   },
   "files": [
     "dist",
+    "rune/session-comms/",
     "LICENSE"
   ],
   "scripts": {

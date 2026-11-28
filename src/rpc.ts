@@ -12,6 +12,7 @@ export const MAX_ASK_TIMEOUT_MS = 600_000;
 export const MAX_RETAINED_REQUESTS = 200;
 export const MAX_ACTIVITY_CHARS = 160;
 export const MAX_ACTIVITIES = 200;
+export const MAX_REPLY_IMAGE_BYTES = 4 * 1024 * 1024;
 export const PRESENCE_LEASE_MS = 45_000;
 export const MAX_PRESENCE_INSTANCES = 256;
 export const MAX_PRESENCE_SESSIONS = 64;
@@ -65,6 +66,8 @@ export type RosterEntry = {
 export type AskReply = {
   readonly text: string;
   readonly attachments: ReadonlyArray<Attachment>;
+  /** An image reply was queued natively to this session; its data is not in this result. */
+  readonly imageQueued?: true;
 };
 
 export type ListInput = {
@@ -76,9 +79,23 @@ export type ListOutput = { readonly sessions: ReadonlyArray<RosterEntry> };
 export type StatusInput = { readonly sessionID: string; readonly target?: string };
 export type StatusOutput = { readonly session: RosterEntry; readonly receipts: ReadonlyArray<Receipt> };
 export type PendingInput = { readonly sessionID: string };
+/** A staged image proposal. The token is redeemable only from the RPC reply path. */
+export type StagedImage = {
+  readonly requestId: string;
+  readonly token: string;
+  readonly messageID: string;
+  readonly imageIndex: number;
+  readonly mime: string;
+  /** Sanitized excerpt of the source user text for dialog recognition. */
+  readonly sourceText?: string;
+  /** Sanitized attachment name or mention label for dialog recognition. */
+  readonly fileName?: string;
+};
 export type PendingOutput = {
   readonly outgoing: ReadonlyArray<Receipt>;
   readonly incoming: ReadonlyArray<Receipt>;
+  /** Omitted when empty. Never included in receipts, journal entries, or changed events. */
+  readonly stagedImages?: ReadonlyArray<StagedImage>;
 };
 export type SendInput = {
   readonly sessionID: string;
@@ -98,8 +115,13 @@ export type AskOutput = {
 export type ReplyInput = {
   readonly sessionID: string;
   readonly replyTo: string;
+  /** Empty is allowed only when `image` or `stagedImageToken` is present. */
   readonly text: string;
   readonly attachments?: ReadonlyArray<Attachment>;
+  /** One explicit base64 `data:image/{png,jpeg,gif,webp};base64,...` URL, at most 4 MiB decoded. */
+  readonly image?: string;
+  /** Opaque token from RPC pending `stagedImages`; mutually exclusive with `image`. */
+  readonly stagedImageToken?: string;
 };
 export type ReplyOutput = {
   readonly receipt: Receipt;
@@ -176,6 +198,15 @@ const ReceiptSchema = Schema.Struct({
   failure: Schema.optionalKey(Schema.String),
 });
 const ReceiptListSchema = Schema.Array(ReceiptSchema);
+const StagedImageSchema = Schema.Struct({
+  requestId: Schema.String,
+  token: Schema.String,
+  messageID: Schema.String,
+  imageIndex: Schema.Number,
+  mime: Schema.String,
+  sourceText: Schema.optionalKey(Schema.String),
+  fileName: Schema.optionalKey(Schema.String),
+});
 const RosterSchema = Schema.Struct({
   id: Schema.String,
   title: Schema.NullOr(Schema.String),
@@ -192,6 +223,7 @@ const RosterSchema = Schema.Struct({
 const AskReplySchema = Schema.Struct({
   text: Schema.String,
   attachments: AttachmentListSchema,
+  imageQueued: Schema.optionalKey(Schema.Literal(true)),
 });
 const SessionInput = Schema.Struct({ sessionID: Schema.String });
 const SendInputSchema = Schema.Struct({
@@ -240,7 +272,11 @@ export const sessionCommsRpc = {
     },
     pending: {
       input: Schema.toStandardSchemaV1(SessionInput),
-      output: Schema.toStandardSchemaV1(Schema.Struct({ outgoing: ReceiptListSchema, incoming: ReceiptListSchema }),),
+      output: Schema.toStandardSchemaV1(Schema.Struct({
+        outgoing: ReceiptListSchema,
+        incoming: ReceiptListSchema,
+        stagedImages: Schema.optionalKey(Schema.Array(StagedImageSchema)),
+      }),),
     },
     send: {
       input: Schema.toStandardSchemaV1(SendInputSchema),
@@ -268,6 +304,8 @@ export const sessionCommsRpc = {
         replyTo: Schema.String,
         text: Schema.String,
         attachments: Schema.optionalKey(AttachmentListSchema),
+        image: Schema.optionalKey(Schema.String),
+        stagedImageToken: Schema.optionalKey(Schema.String),
       }),),
       output: Schema.toStandardSchemaV1(Schema.Struct({
         receipt: ReceiptSchema,

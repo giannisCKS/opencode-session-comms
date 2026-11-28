@@ -60,12 +60,18 @@ export type RequestRecord = {
   replyPreview?: string;
   failure?: string;
   replyInFlight?: boolean;
+  /** A native image reply is queued or awaiting its admission result. */
+  imageReplyInFlight?: boolean;
   ackInFlight?: boolean;
   cancelInFlight?: boolean;
   /** Persisted intent for an interrupted action. Never restored as an in-flight flag. */
   pending?: PendingAction | undefined;
   /** Which action was interrupted before its outcome was known. */
   uncertain?: PendingAction | undefined;
+  /** In-memory only: the requester asked for an image reply, not authorization. */
+  requestImage?: boolean;
+  /** In-memory only proposal shared through the coordination state. Never journaled. */
+  stagedImage?: StagedImageProposal | undefined;
 };
 
 /** Durable subset of a request. Peer content is persisted only as a bounded replyPreview. */
@@ -89,7 +95,7 @@ export type JournalRecord = {
 };
 
 export type AskResult =
-  | { status: "replied"; request: RequestRecord; envelope: PeerEnvelope }
+  | { status: "replied"; request: RequestRecord; envelope: PeerEnvelope; imageQueued?: true }
   | { status: "timeout"; request: RequestRecord; timeoutMs: number }
   | { status: "aborted"; request: RequestRecord };
 
@@ -101,6 +107,24 @@ export type Waiter = {
   owner?: symbol;
   signal?: AbortSignal;
   onAbort?: () => void;
+};
+
+/** Immutable identity and digest for one staged image proposal. Bytes are never retained. */
+export type StagedImageProposal = {
+  readonly requestId: string;
+  readonly token: string;
+  readonly messageID: string;
+  readonly imageIndex: number;
+  readonly mime: string;
+  readonly sessionID: string;
+  readonly digest: string;
+  readonly expiresAt: number;
+  /** Sanitized excerpt of the source user text; never bytes or the token. */
+  readonly sourceText?: string;
+  /** Sanitized recognizable attachment name or mention label. */
+  readonly fileName?: string;
+  /** Service that staged this proposal; cleared with that service's owned state. */
+  readonly owner?: symbol;
 };
 
 export type EnvelopeKind =
@@ -123,6 +147,8 @@ export type PeerEnvelope = {
     readonly directory: string;
   };
   readonly body?: string;
+  /** Exact native message ID when this envelope carries a Session Comms image. */
+  readonly inboxMessageID?: string;
   readonly attachments?: ReadonlyArray<Attachment>;
   readonly summary?: string;
   readonly task?: string;

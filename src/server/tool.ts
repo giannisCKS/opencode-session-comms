@@ -1,5 +1,5 @@
 import { MAX_SUMMARY_CHARS, MAX_TASK_CHARS } from "../rpc.js";
-import { ACTIONS, type Action } from "./constants.js";
+import { ACTIONS, MESSAGE_ID, type Action } from "./constants.js";
 import {
   formatActivityResult,
   formatAskResult,
@@ -17,11 +17,32 @@ import {
   askTimeout,
   boundedText,
   optionalBoolean,
+  optionalNumber,
   optionalString,
   parseAttachments,
   quote,
   requiredText,
 } from "./util.js";
+
+function positiveImageIndex(value: unknown): number | undefined {
+  const imageIndex = optionalNumber(value, "imageIndex");
+  if (imageIndex === undefined) return undefined;
+  if (!Number.isInteger(imageIndex) || imageIndex < 1) {
+    throw new SessionCommsError("imageIndex must be a positive integer (1-based attachment index).");
+  }
+  return imageIndex;
+}
+
+function receivedImageHandle(value: unknown): string | undefined {
+  const messageID = optionalString(value, "receivedImage");
+  if (messageID === undefined) return undefined;
+  if (!messageID || !MESSAGE_ID.test(messageID)) {
+    throw new SessionCommsError(
+      "receivedImage must be the exact native message ID of an image received through Session Comms.",
+    );
+  }
+  return messageID;
+}
 
 export async function runToolAction(
   ctx: Context,
@@ -38,6 +59,15 @@ export async function runToolAction(
   const action = input.action;
   if (typeof action !== "string" || !ACTIONS.includes(action as Action)) {
     throw new SessionCommsError(`Unknown action. Use one of: ${ACTIONS.join(", ")}.`);
+  }
+  if (input.imageIndex !== undefined && action !== "reply" && action !== "send") {
+    throw new SessionCommsError(`Action ${action} does not accept imageIndex.`);
+  }
+  if (input.receivedImage !== undefined && action !== "reply" && action !== "send") {
+    throw new SessionCommsError(`Action ${action} does not accept receivedImage.`);
+  }
+  if (input.requestImage !== undefined && action !== "ask") {
+    throw new SessionCommsError(`Action ${action} does not accept requestImage.`);
   }
   const directory = optionalString(input.directory, "directory");
   if (directory !== undefined && !directory) throw new SessionCommsError("directory must not be empty.");
@@ -93,6 +123,35 @@ export async function runToolAction(
     case "send": {
       const to = optionalString(input.to, "to");
       if (!to?.trim()) throw new SessionCommsError("Target session is required.");
+      const imageIndex = positiveImageIndex(input.imageIndex);
+      const receivedImage = receivedImageHandle(input.receivedImage);
+      if (imageIndex !== undefined && receivedImage !== undefined) {
+        throw new SessionCommsError("Use either imageIndex or receivedImage, not both.");
+      }
+      if (imageIndex !== undefined || receivedImage !== undefined) {
+        if (parseAttachments(input.attachments).length > 0) {
+          throw new SessionCommsError("An image send does not accept attachments; the image comes from the current user prompt or a received image.");
+        }
+        const text = optionalString(input.text, "text");
+        if (signal?.aborted) throw new SessionCommsError("Image send was aborted.");
+        const { request, target } = await service.sendImage(
+          {
+            sessionID,
+            target: to,
+            ...(imageIndex === undefined ? {} : { imageIndex }),
+            ...(receivedImage === undefined ? {} : { receivedImage }),
+            ...(text === undefined ? {} : { text }),
+            ...(directory ? { directory } : {}),
+            ...(signal === undefined ? {} : { signal }),
+          },
+          { ...origin, via: "tool" },
+        );
+        return `${formatQueued(target, "message", request.id)} ${
+          receivedImage === undefined
+            ? "An image authorized by the current user prompt was included."
+            : "A received Session Comms image was forwarded."
+        }`;
+      }
       const { request, target } = await service.send(
         {
           sessionID,
@@ -108,6 +167,7 @@ export async function runToolAction(
     case "ask": {
       const to = optionalString(input.to, "to");
       if (!to?.trim()) throw new SessionCommsError("Target session is required.");
+      const requestImage = optionalBoolean(input.requestImage, "requestImage");
       const { result, target } = await service.ask(
         {
           sessionID,
@@ -115,6 +175,7 @@ export async function runToolAction(
           text: requiredText(input.text),
           attachments: parseAttachments(input.attachments),
           timeoutMs: askTimeout(input.timeoutMs),
+          ...(requestImage === true ? { requestImage: true } : {}),
           ...(signal === undefined ? {} : { signal }),
           ...(directory ? { directory } : {}),
         },
@@ -125,6 +186,68 @@ export async function runToolAction(
     case "reply": {
       const replyTo = optionalString(input.replyTo, "replyTo");
       if (!replyTo?.trim()) throw new SessionCommsError("replyTo is required for a reply.");
+      const imageIndex = positiveImageIndex(input.imageIndex);
+      const receivedImage = receivedImageHandle(input.receivedImage);
+      if (imageIndex !== undefined && receivedImage !== undefined) {
+        throw new SessionCommsError("Use either imageIndex or receivedImage, not both.");
+      }
+      if (receivedImage !== undefined) {
+        if (parseAttachments(input.attachments).length > 0) {
+          throw new SessionCommsError("A received image reply does not accept attachments.");
+        }
+        const text = optionalString(input.text, "text");
+        if (signal?.aborted) throw new SessionCommsError("Image reply was aborted.");
+        const { request, delivered } = await service.reply(
+          {
+            sessionID,
+            replyTo,
+            text: text ?? "",
+            attachments: [],
+            receivedImage,
+            ...(signal === undefined ? {} : { signal }),
+          },
+          { ...origin, via: "tool" },
+        );
+        return `${formatReplyResult(request, delivered)} A received Session Comms image was included.`;
+      }
+      if (imageIndex !== undefined) {
+        if (input.text !== undefined) {
+          if (typeof input.text !== "string") throw new SessionCommsError("text must be a string.");
+          if (input.text.trim()) {
+            throw new SessionCommsError(
+              "An image reply proposal does not accept text. Add text in the Reply dialog.",
+            );
+          }
+        }
+        if (parseAttachments(input.attachments).length > 0) {
+          throw new SessionCommsError(
+            "An image reply proposal does not accept attachments. Add text in the Reply dialog.",
+          );
+        }
+        if (signal?.aborted) throw new SessionCommsError("Image reply staging was aborted.");
+        const auto = await service.replyAuthorizedImage(
+          {
+            sessionID,
+            replyTo,
+            imageIndex,
+            ...(signal === undefined ? {} : { signal }),
+          },
+          { ...origin, via: "tool" },
+        );
+        if (auto) {
+          return `${formatReplyResult(auto.request, auto.delivered)} An image marked shareable by the current user prompt was included.`;
+        }
+        const { request } = await service.stageReplyImage(
+          {
+            sessionID,
+            replyTo,
+            imageIndex,
+            ...(signal === undefined ? {} : { signal }),
+          },
+          { ...origin, via: "tool" },
+        );
+        return `Image reply staged for request ${quote(request.id)}. The image was not sent. Open the Reply dialog for this session to review and send it; you may add text there. Staging does not authorize or queue delivery.`;
+      }
       const { request, delivered } = await service.reply(
         {
           sessionID,

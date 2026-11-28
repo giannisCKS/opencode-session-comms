@@ -6,6 +6,15 @@ export const LEGACY_ALIAS_KEY = "session_comms.aliases.v1";
 export const ALIAS_KEY_PREFIX = "session_comms.alias.v2.";
 export const JOURNAL_KEY_PREFIX = "session_comms.request.v1.";
 export const JOURNAL_VERSION = 1;
+// Consumed direct-image authorizations are durable and independent of receipt retention.
+export const DIRECT_AUTH_KEY_PREFIX = "session_comms.direct-auth.v1.";
+export const DIRECT_AUTH_VERSION = 1;
+// Verified provenance for images received through Session Comms. No bytes or paths.
+// Live retention is bounded by count and age; a failed live prune blocks the admission.
+export const RECEIVED_IMAGE_KEY_PREFIX = "session_comms.received-image.v1.";
+export const RECEIVED_IMAGE_VERSION = 1;
+export const MAX_RECEIVED_IMAGES = 200;
+export const RECEIVED_IMAGE_TTL_MS = 24 * 60 * 60_000;
 export const PAGE_LIMIT = 100;
 export const MAX_PAGES = 100;
 export const PREVIEW_CHARS = 240;

@@ -1,3 +1,4 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   DEFAULT_ASK_TIMEOUT_MS,
   MAX_ACTIVITY_CHARS,
@@ -7,25 +8,51 @@ import {
   MAX_RETAINED_REQUESTS,
   MAX_SUMMARY_CHARS,
   MAX_TASK_CHARS,
+  MAX_TEXT_CHARS,
   PRESENCE_LEASE_MS,
   type Attachment,
   type PresenceOutput,
   type Receipt,
   type RequestKind,
+  type StagedImage,
 } from "../rpc.js";
 import {
   ACTIVITY_SESSION_ID,
   ACTIVITY_VERSION,
   ALIAS_PATTERN,
+  DIRECT_AUTH_KEY_PREFIX,
+  DIRECT_AUTH_VERSION,
   FULL_SESSION_ID,
   INSTANCE_ID,
   JOURNAL_KEY_PREFIX,
   MAX_PAGES,
+  MAX_RECEIVED_IMAGES,
+  MESSAGE_ID,
   PAGE_LIMIT,
+  RECEIVED_IMAGE_KEY_PREFIX,
+  RECEIVED_IMAGE_TTL_MS,
+  RECEIVED_IMAGE_VERSION,
+  REQUEST_ID,
+  SESSION_REF,
   type PendingAction,
 } from "./constants.js";
 import { activityKey, loadActivities, parseActivity, pruneActivities } from "./activity.js";
-import { formatEnvelope } from "./format.js";
+import { formatEnvelope, formatPeerText } from "./format.js";
+import {
+  matchesAskMessage,
+  parseReceivedImage,
+  receivedImageKey,
+  receivedMetadataMatches,
+  selectLatestSendImage,
+  selectLatestSharedImage,
+  selectLatestUserImage,
+  selectReceivedImage,
+  selectSendImage,
+  selectSharedImageIfMarked,
+  selectStagedImage,
+  type ReceivedImageRecord,
+  type SelectedImage,
+} from "./image-reply.js";
 import { journalKey, journalOf, parseJournal, recover } from "./journal.js";
 import type {
   Activity,
@@ -36,6 +63,7 @@ import type {
   PeerEnvelope,
   RequestRecord,
   SessionSummary,
+  StagedImageProposal,
   Waiter,
 } from "./model.js";
 import {
@@ -58,7 +86,7 @@ import {
   writeAliasRecord,
 } from "./sessions.js";
 import type { CoordinationState } from "./state.js";
-import { SessionCommsError, boundedText, messageOf, newID, preview, quote, requiredText } from "./util.js";
+import { SessionCommsError, boundedText, messageOf, newID, parseReplyImage, preview, quote, replyText, requiredText } from "./util.js";
 
 type Admission = {
   request: RequestRecord;
@@ -68,9 +96,178 @@ type Admission = {
   senderID: string;
   label: string;
   requireConnected?: boolean;
+  /** Deterministic native inbox ID for a direct image send. */
+  nativeMessageID?: string;
+  /** Resolves the one authorized image after the durable intent write. */
+  resolveImage?: () => Promise<ImageSource>;
+  /** Durable proof that this admission delivered a Session Comms image. */
+  provenance?: ImageProvenance;
+  /** Verified identity of the preflight source; recorded before the final revalidation. */
+  provenanceSource?: ImageIdentity;
+  /** Durably consumes the one-shot authorization before the queue call. */
+  consume?: () => Promise<void>;
   onRetained?: () => void;
   onFailure?: () => void;
 };
+
+/** Validated image bytes plus the identity used for admission proof. */
+type ImageIdentity = {
+  readonly mime: string;
+  readonly digest: string;
+};
+
+type ImageSource = ImageIdentity & {
+  readonly dataUrl: string;
+};
+
+type ImageProvenance = {
+  readonly messageID: string;
+  readonly recipientID: string;
+  readonly kind: "message" | "reply";
+  readonly requestID: string;
+  readonly senderID: string;
+};
+
+type PeerMessageMetadata = {
+  readonly requestID: string;
+  readonly senderSessionID: string;
+  readonly kind: EnvelopeKind;
+  readonly inboxMessageID?: string;
+};
+
+const PEER_METADATA_KINDS: ReadonlySet<string> = new Set<EnvelopeKind>([
+  "message",
+  "ask",
+  "reply",
+  "handover",
+  "receipt",
+  "cancel-request",
+]);
+
+/** Parses only metadata this plugin writes when queueing a peer message. */
+function peerMessageMetadata(message: unknown): PeerMessageMetadata | undefined {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return undefined;
+  const record = message as Record<string, unknown>;
+  if (record.role !== "user" && record.type !== "user") return undefined;
+  const raw = record.metadata;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const metadata = raw as Record<string, unknown>;
+  if (metadata.source !== "opencode-session-comms") return undefined;
+  if (typeof metadata.requestID !== "string" || !REQUEST_ID.test(metadata.requestID)) {
+    return undefined;
+  }
+  if (
+    typeof metadata.senderSessionID !== "string" ||
+    !SESSION_REF.test(metadata.senderSessionID)
+  ) {
+    return undefined;
+  }
+  if (typeof metadata.kind !== "string" || !PEER_METADATA_KINDS.has(metadata.kind)) {
+    return undefined;
+  }
+  if (
+    metadata.inboxMessageID !== undefined &&
+    (typeof metadata.inboxMessageID !== "string" || !MESSAGE_ID.test(metadata.inboxMessageID))
+  ) {
+    return undefined;
+  }
+  return {
+    requestID: metadata.requestID,
+    senderSessionID: metadata.senderSessionID,
+    kind: metadata.kind as EnvelopeKind,
+    ...(metadata.inboxMessageID === undefined
+      ? {}
+      : { inboxMessageID: metadata.inboxMessageID }),
+  };
+}
+
+const DIRECT_SEND_DOMAIN = "opencode-session-comms/direct-image-send/v1";
+const DIRECT_INBOX_DOMAIN = "opencode-session-comms/direct-image-inbox/v1";
+
+/** 2.3.0 is the first host that attaches routing metadata to context messages. */
+function supportsPeerContext(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 3);
+}
+
+function directImageID(
+  domain: string,
+  sessionID: string,
+  messageID: string,
+  imageIndex: number,
+  recipient: string,
+): string {
+  return createHash("sha256")
+    .update(domain)
+    .update("\0")
+    .update(sessionID)
+    .update("\0")
+    .update(messageID)
+    .update("\0")
+    .update(String(imageIndex))
+    .update("\0")
+    .update(recipient)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+type DirectAuthMarker = { readonly version: typeof DIRECT_AUTH_VERSION };
+
+function isDirectAuthMarker(value: unknown): value is DirectAuthMarker {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    (value as Record<string, unknown>).version === DIRECT_AUTH_VERSION
+  );
+}
+
+/** Identity and digest of one approved source. Bytes are never retained here. */
+type AuthorizedImage = {
+  readonly messageID: string;
+  readonly imageIndex: number;
+  readonly mime: string;
+  readonly digest: string;
+  readonly sourceText?: string;
+  readonly fileName?: string;
+};
+
+function fingerprintOf(selected: SelectedImage): AuthorizedImage {
+  return {
+    messageID: selected.messageID,
+    imageIndex: selected.imageIndex,
+    mime: selected.mime,
+    digest: selected.digest,
+    ...(selected.sourceText === undefined ? {} : { sourceText: selected.sourceText }),
+    ...(selected.fileName === undefined ? {} : { fileName: selected.fileName }),
+  };
+}
+
+function imageIdentity(dataUrl: string): ImageSource {
+  const match = /^data:([^;]+);base64,/.exec(dataUrl);
+  if (!match) throw new SessionCommsError("The image is not a base64 data URL.");
+  return {
+    dataUrl,
+    mime: match[1]!,
+    digest: createHash("sha256").update(dataUrl).digest("hex"),
+  };
+}
+
+function identityOf(selected: SelectedImage): ImageSource {
+  return { dataUrl: selected.dataUrl, mime: selected.mime, digest: selected.digest };
+}
+
+function verifiedAskIn(messages: readonly unknown[], request: RequestRecord): boolean {
+  return messages.some(
+    (message) =>
+      message !== null &&
+      typeof message === "object" &&
+      matchesAskMessage(message as Parameters<typeof matchesAskMessage>[0], request),
+  );
+}
 
 type Delivery = {
   action: "reply" | "acknowledge" | "cancel";
@@ -80,6 +277,22 @@ type Delivery = {
   senderID: string;
   intent: string;
   subject: string;
+  /** A native attachment URI. Never persisted, echoed, or included in the envelope. */
+  image?: string;
+  /** A one-shot staged proposal, revalidated after the durable intent write. */
+  staged?: StagedImageProposal;
+  /** A structured image ask, revalidated after the durable intent write. */
+  authorized?: AuthorizedImage;
+  /** An exact received-image handle, revalidated after the durable intent write. */
+  received?: string;
+  /** Verified identity of the preflight source; recorded before the final revalidation. */
+  preflight?: ImageIdentity;
+  /** Calling tool message used to locate the received image. */
+  anchor?: string;
+  /** Pre-bound native message ID for a reply that carries an image. */
+  nativeMessageID?: string;
+  /** Tool abort signal, checked immediately before the queue call. */
+  signal?: AbortSignal;
 };
 
 /**
@@ -103,6 +316,15 @@ function requireRevision(revision: number | undefined): void {
   if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) {
     throw new SessionCommsError("revision must be a non-negative integer.");
   }
+}
+
+/** A staged image expires well before its request is likely to be pruned. */
+const STAGED_IMAGE_TTL_MS = 10 * 60_000;
+
+function sameToken(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /**
@@ -199,6 +421,36 @@ export class SessionCommsService {
     }
   }
 
+  /** Records that a pre-admission rejection is known not sent, or reports uncleanable intent. */
+  private async rejectKnownNotSent(
+    request: RequestRecord,
+    subject: string,
+    error: unknown,
+    markFailed = false,
+  ): Promise<never> {
+    const reason = messageOf(error);
+    const notSent = `${subject} was not sent: ${reason}`;
+    request.pending = undefined;
+    request.uncertain = undefined;
+    if (markFailed) {
+      request.state = "failed";
+      request.failure = reason;
+      request.inFlight = false;
+    }
+    try {
+      await this.write(request);
+    } catch {
+      request.failure = `${subject} was not sent, but its durable cleanup could not be recorded.`;
+      await this.emit(request);
+      throw new SessionCommsError(
+        `${notSent}. The durable cleanup could not be recorded; after a restart this request may be reported as unresolved. Do not resend automatically.`,
+      );
+    }
+    await this.emit(request);
+    await this.prune();
+    throw new SessionCommsError(notSent);
+  }
+
   /** Confirms a completed transition. A storage failure cannot be reported as durable success. */
   private async confirm(request: RequestRecord, label: string): Promise<void> {
     request.pending = undefined;
@@ -222,6 +474,9 @@ export class SessionCommsService {
     if (this.disposed) return;
     this.disposed = true;
     this.emitChanged = undefined;
+    for (const request of this.requests.values()) {
+      if (request.stagedImage?.owner === this.token) request.stagedImage = undefined;
+    }
     for (const [requestID, waiter] of this.waiters) {
       if (waiter.owner !== this.token) continue;
       const request = this.requests.get(requestID);
@@ -305,6 +560,231 @@ export class SessionCommsService {
         request.state !== "failed" &&
         request.state !== "uncertain",
     );
+  }
+
+  /**
+   * Bounded model-only correlation for one verified peer message. An image
+   * handle is read only when this exact message advertises one and the stored
+   * provenance agrees; that hint does not depend on receipt retention. Other
+   * correlation uses a retained receipt. Peer text is never read here.
+   */
+  async peerHint(
+    sessionID: string,
+    message: unknown,
+  ): Promise<{ requestID: string; kind: EnvelopeKind; imageMessageID?: string } | undefined> {
+    const metadata = peerMessageMetadata(message);
+    if (!metadata) return undefined;
+    const imageMessageID = await this.verifiedImageHint(sessionID, message, metadata);
+    if (imageMessageID !== undefined) {
+      return { requestID: metadata.requestID, kind: metadata.kind, imageMessageID };
+    }
+    const request = this.peerRequestFor(sessionID, message, metadata);
+    if (!request) return undefined;
+    return { requestID: request.id, kind: metadata.kind };
+  }
+
+  /** Exact receipt and delivered-message shape for one peer message; never authorization. */
+  private peerRequestFor(
+    sessionID: string,
+    message: unknown,
+    metadata: PeerMessageMetadata,
+  ): RequestRecord | undefined {
+    const request = this.requests.get(metadata.requestID);
+    if (!request) return undefined;
+    // Receipts and replies travel back from the original target to the original sender.
+    if (metadata.kind === "receipt" || metadata.kind === "reply") {
+      return request.from === sessionID && request.to === metadata.senderSessionID
+        ? request
+        : undefined;
+    }
+    if (request.to !== sessionID || request.from !== metadata.senderSessionID) return undefined;
+    if (metadata.kind === "cancel-request") return request;
+    if (request.kind !== metadata.kind) return undefined;
+    if (metadata.kind === "ask") {
+      return this.openAsks(sessionID).includes(request) &&
+        (message as { readonly id?: unknown }).id === request.messageID
+        ? request
+        : undefined;
+    }
+    return request;
+  }
+
+  /** Reads one exact advertised handle; expired, foreign, or mismatched records omit guidance. */
+  private async verifiedImageHint(
+    sessionID: string,
+    message: unknown,
+    metadata: PeerMessageMetadata,
+  ): Promise<string | undefined> {
+    const handle = metadata.inboxMessageID;
+    if (handle === undefined) return undefined;
+    if (metadata.kind !== "message" && metadata.kind !== "reply") return undefined;
+    if ((message as { readonly id?: unknown }).id !== handle) return undefined;
+    let record: ReceivedImageRecord;
+    try {
+      record = await this.receivedImageOf(handle);
+    } catch {
+      return undefined;
+    }
+    if (record.recipientID !== sessionID || record.requestID !== metadata.requestID) {
+      return undefined;
+    }
+    if (!receivedMetadataMatches((message as { readonly metadata?: unknown }).metadata, record)) {
+      return undefined;
+    }
+    return handle;
+  }
+
+  /**
+   * Durably claims one direct-image authorization. The marker is independent of
+   * receipt retention and is never swept. Clearing all plugin storage resets it.
+   * A claim precedes the queue call, so a later known-not-sent outcome still
+   * requires a fresh user prompt.
+   */
+  private async consumeDirectAuthorization(requestID: string): Promise<void> {
+    const key = `${DIRECT_AUTH_KEY_PREFIX}${requestID}`;
+    await this.coordination.withJournalMutex(async () => {
+      let existing: unknown;
+      try {
+        existing = await this.ctx.storage.get(key);
+      } catch (error) {
+        throw new SessionCommsError(
+          `Direct image authorization state could not be read: ${messageOf(error)}`,
+        );
+      }
+      if (existing !== undefined) {
+        if (isDirectAuthMarker(existing)) {
+          throw new SessionCommsError(
+            "This image send authorization was already used or is still being processed. Send a fresh user message with a new directive.",
+          );
+        }
+        throw new SessionCommsError(
+          "Direct image authorization state is malformed; the image was not sent.",
+        );
+      }
+      try {
+        await this.ctx.storage.set(
+          key,
+          { version: DIRECT_AUTH_VERSION } as Parameters<Context["storage"]["set"]>[1],
+        );
+      } catch (error) {
+        throw new SessionCommsError(
+          `Direct image authorization could not be recorded: ${messageOf(error)}`,
+        );
+      }
+    });
+  }
+
+  /**
+   * Records durable proof for one admitted image. No bytes or paths are stored.
+   * Live records are trimmed before each write; failing to prune a live record
+   * fails the admission. Expired records are rejected on read even if removal fails.
+   */
+  private async registerReceivedImage(
+    provenance: ImageProvenance,
+    source: ImageIdentity,
+  ): Promise<void> {
+    const record: ReceivedImageRecord = {
+      version: RECEIVED_IMAGE_VERSION,
+      messageID: provenance.messageID,
+      recipientID: provenance.recipientID,
+      kind: provenance.kind,
+      requestID: provenance.requestID,
+      senderID: provenance.senderID,
+      mime: source.mime,
+      digest: source.digest,
+      createdAt: Date.now(),
+    };
+    await this.coordination.withJournalMutex(async () => {
+      const now = Date.now();
+      const result = await this.ctx.storage.scan({
+        prefix: RECEIVED_IMAGE_KEY_PREFIX,
+        limit: MAX_RECEIVED_IMAGES * 2,
+      });
+      const existing = result.entries
+        .map((entry) => parseReceivedImage(entry.key, entry.value))
+        .filter((entry): entry is ReceivedImageRecord => entry !== undefined)
+        .sort((left, right) => left.createdAt - right.createdAt);
+      const expired = existing.filter((entry) => entry.createdAt + RECEIVED_IMAGE_TTL_MS <= now);
+      const live = existing.filter((entry) => entry.createdAt + RECEIVED_IMAGE_TTL_MS > now);
+      const excess = Math.max(0, live.length - (MAX_RECEIVED_IMAGES - 1));
+      for (const stale of expired) {
+        try {
+          await this.ctx.storage.remove(receivedImageKey(stale.messageID));
+        } catch {
+          // Expiry still rejects these records on lookup.
+        }
+      }
+      // Live trimming must succeed or the admitted-count bound is not real.
+      for (const stale of live.slice(0, excess)) {
+        await this.ctx.storage.remove(receivedImageKey(stale.messageID));
+      }
+      await this.ctx.storage.set(
+        receivedImageKey(record.messageID),
+        record as Parameters<Context["storage"]["set"]>[1],
+      );
+    });
+  }
+
+  /** Reads one exact handle. Expired or malformed records fail closed. */
+  private async receivedImageOf(messageID: string): Promise<ReceivedImageRecord> {
+    let value: unknown;
+    try {
+      value = await this.ctx.storage.get(receivedImageKey(messageID));
+    } catch (error) {
+      throw new SessionCommsError(
+        `The received image record could not be read: ${messageOf(error)}`,
+      );
+    }
+    if (value === undefined) {
+      throw new SessionCommsError(
+        "The received image reference is unknown or expired; the image was not sent.",
+      );
+    }
+    const record = parseReceivedImage(receivedImageKey(messageID), value);
+    if (!record) {
+      throw new SessionCommsError(
+        "The received image record is malformed; the image was not sent.",
+      );
+    }
+    if (record.createdAt + RECEIVED_IMAGE_TTL_MS <= Date.now()) {
+      try {
+        await this.ctx.storage.remove(receivedImageKey(messageID));
+      } catch {
+        // Ignored: expiry already rejects the record.
+      }
+      throw new SessionCommsError(
+        "The received image reference is unknown or expired; the image was not sent.",
+      );
+    }
+    return record;
+  }
+
+  /** Resolves a handle only for its recorded recipient at the current tool anchor. */
+  private async verifyReceivedImage(
+    messageID: string,
+    sessionID: string,
+    anchor: string,
+  ): Promise<SelectedImage> {
+    const record = await this.receivedImageOf(messageID);
+    if (record.recipientID !== sessionID) {
+      throw new SessionCommsError(
+        "That received image was addressed to another session; the image was not sent.",
+      );
+    }
+    const messages = await this.ctx.session.context({ sessionID });
+    return selectReceivedImage(messages, anchor, messageID, record);
+  }
+
+  /** Only an exact ask retained for this recipient is a trusted peer admission. */
+  private verifiedPeerAdmission(message: unknown, sessionID: string): boolean {
+    if (!message || typeof message !== "object") return false;
+    for (const request of this.requests.values()) {
+      if (request.kind !== "ask" || request.to !== sessionID) continue;
+      if (matchesAskMessage(message as Parameters<typeof matchesAskMessage>[0], request)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async list(
@@ -582,17 +1062,22 @@ export class SessionCommsService {
     requestID: string,
     senderID: string,
     messageID?: string,
+    image?: string,
   ): Promise<string | undefined> {
     const result = await this.ctx.session.prompt({
       sessionID: targetID,
       ...(messageID === undefined ? {} : { id: messageID }),
-      text: formatEnvelope(envelope),
+      text: supportsPeerContext(this.ctx.app.version)
+        ? formatPeerText(envelope)
+        : formatEnvelope(envelope),
+      ...(image === undefined ? {} : { files: [{ uri: image }] }),
       delivery: "queue",
       metadata: {
         source: "opencode-session-comms",
         kind,
         requestID,
         senderSessionID: senderID,
+        ...(image !== undefined && messageID !== undefined ? { inboxMessageID: messageID } : {}),
       },
     });
     return typeof result?.id === "string" ? result.id : undefined;
@@ -675,6 +1160,7 @@ export class SessionCommsService {
     sender: SessionSummary,
     text: string,
     attachments: Attachment[],
+    inboxMessageID?: string,
   ): PeerEnvelope {
     return {
       type: "session_comms",
@@ -683,6 +1169,7 @@ export class SessionCommsService {
       id,
       sender: senderOf(sender),
       body: text,
+      ...(inboxMessageID === undefined ? {} : { inboxMessageID }),
       ...(attachments.length > 0 ? { attachments } : {}),
     };
   }
@@ -693,6 +1180,7 @@ export class SessionCommsService {
     replyTo: string;
     body: string;
     note?: string;
+    inboxMessageID?: string;
     attachments?: Attachment[];
   }): PeerEnvelope {
     return {
@@ -704,6 +1192,9 @@ export class SessionCommsService {
       sender: senderOf(response.sender),
       body: response.body,
       ...(response.note === undefined ? {} : { note: response.note }),
+      ...(response.inboxMessageID === undefined
+        ? {}
+        : { inboxMessageID: response.inboxMessageID }),
       ...(response.attachments === undefined || response.attachments.length === 0
         ? {}
         : { attachments: response.attachments }),
@@ -731,6 +1222,62 @@ export class SessionCommsService {
       }
     }
     this.retain(request);
+    if (admission.consume) {
+      try {
+        await admission.consume();
+      } catch (error) {
+        await this.rejectKnownNotSent(request, label, error, true);
+      }
+    }
+    const provenanceSource = admission.provenanceSource;
+    if (admission.provenance !== undefined) {
+      if (provenanceSource === undefined) {
+        await this.rejectKnownNotSent(
+          request,
+          label,
+          new SessionCommsError("The image source could not be resolved; the image was not sent."),
+          true,
+        );
+      }
+      // Record proof from the preflight identity first, so the final revalidation
+      // is the last asynchronous step before the queue call.
+      try {
+        await this.registerReceivedImage(admission.provenance, provenanceSource!);
+      } catch (error) {
+        await this.rejectKnownNotSent(
+          request,
+          label,
+          new SessionCommsError(
+            `The received-image provenance could not be recorded: ${messageOf(error)}`,
+          ),
+          true,
+        );
+      }
+    }
+    let image: ImageSource | undefined;
+    if (admission.resolveImage) {
+      try {
+        image = await admission.resolveImage();
+      } catch (error) {
+        await this.rejectKnownNotSent(request, label, error, true);
+      }
+    }
+    if (admission.provenance !== undefined) {
+      if (
+        image === undefined ||
+        image.mime !== provenanceSource!.mime ||
+        image.digest !== provenanceSource!.digest
+      ) {
+        await this.rejectKnownNotSent(
+          request,
+          label,
+          new SessionCommsError(
+            "The image source changed after its provenance was recorded; the image was not sent.",
+          ),
+          true,
+        );
+      }
+    }
     admission.onRetained?.();
     try {
       const admissionID = await this.queue(
@@ -739,13 +1286,18 @@ export class SessionCommsService {
         kind,
         request.id,
         senderID,
-        request.messageID,
+        request.messageID ?? admission.nativeMessageID,
+        image?.dataUrl,
       );
       if (admissionID !== undefined) request.admissionID = admissionID;
     } catch (error) {
+      const failure =
+        image === undefined
+          ? messageOf(error)
+          : "Native image attachment admission failed; outcome unconfirmed.";
       request.state = "uncertain";
       request.uncertain = "admission";
-      request.failure = messageOf(error);
+      request.failure = failure;
       request.inFlight = false;
       request.pending = undefined;
       admission.onFailure?.();
@@ -753,7 +1305,7 @@ export class SessionCommsService {
       await this.prune();
       await this.emit(request);
       throw new SessionCommsError(
-        `${label} admission is unconfirmed: ${messageOf(error)}. Do not resend automatically.`,
+        `${label} admission is unconfirmed: ${failure}. Do not resend automatically.`,
       );
     }
     request.inFlight = false;
@@ -761,19 +1313,123 @@ export class SessionCommsService {
 
   /** Shared durable transition: intent, queue, and unconfirmed-outcome reporting. */
   private async deliver(request: RequestRecord, delivery: Delivery): Promise<void> {
+    if (delivery.action !== "reply" && request.uncertain === "reply") {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} has an unresolved reply delivery; the ${delivery.action} notice was not sent. Do not resend automatically.`,
+      );
+    }
     await this.intent(request, delivery.action, delivery.intent);
+    let image: ImageSource | undefined =
+      delivery.image === undefined ? undefined : imageIdentity(delivery.image);
+    const preflight: ImageIdentity | undefined =
+      delivery.preflight ??
+      (delivery.staged === undefined
+        ? delivery.authorized === undefined
+          ? image
+          : { mime: delivery.authorized.mime, digest: delivery.authorized.digest }
+        : { mime: delivery.staged.mime, digest: delivery.staged.digest });
+    if (preflight !== undefined) {
+      if (delivery.nativeMessageID === undefined) {
+        await this.rejectKnownNotSent(
+          request,
+          delivery.subject,
+          new SessionCommsError("The image reply has no native message ID; it was not sent."),
+        );
+      }
+      // Record proof from the preflight identity first, so the final source check
+      // is the last asynchronous step before the queue call.
+      try {
+        await this.registerReceivedImage(
+          {
+            messageID: delivery.nativeMessageID!,
+            recipientID: delivery.recipientID,
+            kind: "reply",
+            requestID: request.id,
+            senderID: delivery.senderID,
+          },
+          preflight,
+        );
+      } catch (error) {
+        await this.rejectKnownNotSent(
+          request,
+          delivery.subject,
+          new SessionCommsError(
+            `The received-image provenance could not be recorded: ${messageOf(error)}`,
+          ),
+        );
+      }
+    }
+    if (delivery.staged !== undefined || delivery.authorized !== undefined) {
+      try {
+        image =
+          delivery.staged !== undefined
+            ? identityOf(await this.verifyStagedImage(request, delivery.staged))
+            : identityOf(await this.verifyAuthorizedImage(request, delivery.authorized!));
+      } catch (error) {
+        await this.rejectKnownNotSent(request, delivery.subject, error);
+      }
+    }
+    if (delivery.received !== undefined) {
+      if (delivery.anchor === undefined) {
+        await this.rejectKnownNotSent(
+          request,
+          delivery.subject,
+          new SessionCommsError("A received image reply requires the calling tool message."),
+        );
+      }
+      try {
+        image = identityOf(
+          await this.verifyReceivedImage(delivery.received, request.to, delivery.anchor!),
+        );
+      } catch (error) {
+        await this.rejectKnownNotSent(request, delivery.subject, error);
+      }
+    }
+    if (delivery.signal?.aborted) {
+      await this.rejectKnownNotSent(
+        request,
+        delivery.subject,
+        new SessionCommsError("The image reply was aborted."),
+      );
+    }
+    if (
+      preflight !== undefined &&
+      (image === undefined ||
+        image.mime !== preflight.mime ||
+        image.digest !== preflight.digest)
+    ) {
+      await this.rejectKnownNotSent(
+        request,
+        delivery.subject,
+        new SessionCommsError(
+          "The image source changed after its provenance was recorded; the image was not sent.",
+        ),
+      );
+    }
     try {
-      await this.queue(delivery.recipientID, delivery.envelope, delivery.kind, request.id, delivery.senderID);
+      await this.queue(
+        delivery.recipientID,
+        delivery.envelope,
+        delivery.kind,
+        request.id,
+        delivery.senderID,
+        delivery.nativeMessageID,
+        image?.dataUrl,
+      );
     } catch (error) {
+      const failure =
+        image === undefined
+          ? messageOf(error)
+          : "Native image attachment admission failed; outcome unconfirmed.";
       request.state = "uncertain";
       request.uncertain = delivery.action;
-      request.failure = messageOf(error);
+      request.failure = failure;
       request.pending = undefined;
       await this.tryWrite(request);
       await this.prune();
       await this.emit(request);
       throw new SessionCommsError(
-        `${delivery.subject} delivery is unconfirmed: ${messageOf(error)}. Do not resend automatically.`,
+        `${delivery.subject} delivery is unconfirmed: ${failure}. Do not resend automatically.`,
       );
     }
   }
@@ -849,6 +1505,285 @@ export class SessionCommsService {
     return request;
   }
 
+  /** Removes expired proposals from shared request records. */
+  private pruneStagedImages(): void {
+    const now = Date.now();
+    for (const request of this.requests.values()) {
+      if (request.stagedImage !== undefined && request.stagedImage.expiresAt <= now) {
+        request.stagedImage = undefined;
+      }
+    }
+  }
+
+  /** RPC-only view of live proposals for this session's incoming requests. */
+  stagedImagesFor(sessionID: string): StagedImage[] {
+    this.pruneStagedImages();
+    const staged: StagedImage[] = [];
+    for (const request of this.requests.values()) {
+      const proposal = request.stagedImage;
+      if (!proposal) continue;
+      if (proposal.sessionID !== sessionID || request.to !== sessionID) continue;
+      if (request.uncertain !== undefined || request.replyInFlight) continue;
+      if (request.state === "replied" || request.state === "failed" || request.state === "uncertain") {
+        continue;
+      }
+      staged.push({
+        requestId: proposal.requestId,
+        token: proposal.token,
+        messageID: proposal.messageID,
+        imageIndex: proposal.imageIndex,
+        mime: proposal.mime,
+        ...(proposal.sourceText === undefined ? {} : { sourceText: proposal.sourceText }),
+        ...(proposal.fileName === undefined ? {} : { fileName: proposal.fileName }),
+      });
+    }
+    return staged;
+  }
+
+  /**
+   * Records one image proposal from the current user message. Nothing is queued;
+   * only the exact digest and descriptors leave this call, never bytes.
+   */
+  async stageReplyImage(
+    input: {
+      sessionID: string;
+      replyTo: string;
+      imageIndex: number;
+      signal?: AbortSignal;
+    },
+    origin: Origin = {},
+  ): Promise<{ request: RequestRecord }> {
+    await this.init();
+    if (input.signal?.aborted) {
+      throw new SessionCommsError("Image reply staging was aborted before it started.");
+    }
+    const request = this.requestFor(input.replyTo, input.sessionID);
+    if (request.state === "replied" || request.replyInFlight) {
+      throw new SessionCommsError(`Duplicate reply for request ${quote(request.id)}.`);
+    }
+    if (request.uncertain === "reply") {
+      throw new SessionCommsError(
+        `Reply delivery for request ${quote(request.id)} is unconfirmed after an interruption. Do not resend automatically.`,
+      );
+    }
+    const caller = await currentSession(this.ctx, input.sessionID);
+    if (caller.time.archived) {
+      throw new SessionCommsError(
+        `Session ${quote(input.sessionID)} is archived; the image reply was not staged.`,
+      );
+    }
+    const anchor = origin.source?.messageID;
+    if (!anchor) {
+      throw new SessionCommsError("Image reply staging requires the calling tool message.");
+    }
+    const messages = await this.ctx.session.context({ sessionID: input.sessionID });
+    if (input.signal?.aborted) {
+      throw new SessionCommsError("Image reply staging was aborted.");
+    }
+    const selected = selectStagedImage(messages, anchor, input.imageIndex);
+    await this.assertPermission(
+      input.sessionID,
+      "session_comms.reply",
+      request.from,
+      origin,
+    );
+    if (this.disposed) {
+      throw new SessionCommsError("Session Comms service is disposed; the image reply was not staged.");
+    }
+    if (input.signal?.aborted) {
+      throw new SessionCommsError("Image reply staging was aborted before it was recorded.");
+    }
+    const current = this.requestFor(input.replyTo, input.sessionID);
+    if (
+      current !== request ||
+      current.state === "replied" ||
+      current.replyInFlight ||
+      current.uncertain === "reply"
+    ) {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} is no longer eligible for an image reply; it was not staged.`,
+      );
+    }
+    request.stagedImage = {
+      requestId: request.id,
+      token: randomBytes(32).toString("base64url"),
+      messageID: selected.messageID,
+      imageIndex: selected.imageIndex,
+      mime: selected.mime,
+      sessionID: input.sessionID,
+      digest: selected.digest,
+      expiresAt: Date.now() + STAGED_IMAGE_TTL_MS,
+      ...(selected.sourceText === undefined ? {} : { sourceText: selected.sourceText }),
+      ...(selected.fileName === undefined ? {} : { fileName: selected.fileName }),
+      owner: this.token,
+    };
+    this.pruneStagedImages();
+    return { request };
+  }
+
+  /**
+   * Reserves the one-shot token under the reply lock. The final source check
+   * happens after the durable intent write, immediately before the queue call.
+   */
+  private reserveStagedImage(
+    request: RequestRecord,
+    token: string,
+    sessionID: string,
+    origin: Origin,
+  ): StagedImageProposal {
+    if (origin.via !== "rpc") {
+      throw new SessionCommsError("A staged image can be sent only from the Reply dialog.");
+    }
+    const proposal = request.stagedImage;
+    if (!proposal || !sameToken(proposal.token, token)) {
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} is missing or was replaced. Restage it from the current user message.`,
+      );
+    }
+    if (proposal.sessionID !== sessionID || request.to !== sessionID) {
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} belongs to another session.`,
+      );
+    }
+    if (Date.now() >= proposal.expiresAt) {
+      request.stagedImage = undefined;
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} expired. Restage it from the current user message.`,
+      );
+    }
+    request.stagedImage = undefined;
+    return proposal;
+  }
+
+  /** Re-fetches the active source and requires the exact approved bytes, expiry, and display descriptors. */
+  private async verifyStagedImage(
+    request: RequestRecord,
+    proposal: StagedImageProposal,
+  ): Promise<SelectedImage> {
+    if (Date.now() >= proposal.expiresAt) {
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} expired. Restage it from the current user message.`,
+      );
+    }
+    const messages = await this.ctx.session.context({ sessionID: proposal.sessionID });
+    if (Date.now() >= proposal.expiresAt) {
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} expired. Restage it from the current user message.`,
+      );
+    }
+    const selected = selectLatestUserImage(messages, proposal.messageID, proposal.imageIndex);
+    if (
+      selected.mime !== proposal.mime ||
+      selected.digest !== proposal.digest ||
+      selected.sourceText !== proposal.sourceText ||
+      selected.fileName !== proposal.fileName
+    ) {
+      throw new SessionCommsError(
+        `The staged image for request ${quote(request.id)} no longer matches the current user message or its approved display details. Restage it.`,
+      );
+    }
+    return selected;
+  }
+
+  /** Re-fetches the structured ask and the marked source, then requires the exact approved bytes. */
+  private async verifyAuthorizedImage(
+    request: RequestRecord,
+    authorized: AuthorizedImage,
+  ): Promise<SelectedImage> {
+    if (request.kind !== "ask" || request.requestImage !== true) {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} is no longer a structured image ask; the image was not sent.`,
+      );
+    }
+    if (
+      request.state === "replied" ||
+      request.state === "cancel-requested" ||
+      request.state === "failed" ||
+      request.state === "uncertain" ||
+      request.uncertain !== undefined
+    ) {
+      throw new SessionCommsError(
+        `Request ${quote(request.id)} is no longer eligible for an image reply; the image was not sent.`,
+      );
+    }
+    const messages = await this.ctx.session.context({ sessionID: request.to });
+    if (!verifiedAskIn(messages, request)) {
+      throw new SessionCommsError(
+        `The structured image ask ${quote(request.id)} could not be verified in this session; the image was not sent.`,
+      );
+    }
+    const selected = selectLatestSharedImage(
+      messages,
+      authorized.messageID,
+      authorized.imageIndex,
+      (message) => this.verifiedPeerAdmission(message, request.to),
+    );
+    if (
+      selected.mime !== authorized.mime ||
+      selected.digest !== authorized.digest ||
+      selected.sourceText !== authorized.sourceText ||
+      selected.fileName !== authorized.fileName
+    ) {
+      throw new SessionCommsError(
+        `The shared image for request ${quote(request.id)} no longer matches the current user prompt; the image was not sent.`,
+      );
+    }
+    return selected;
+  }
+
+  /**
+   * Auto-delivers an image reply only for a structured ask whose exact message is
+   * present, when the latest non-peer prompt marks that image as shareable.
+   * Returns undefined so the caller can keep the manual staging fallback.
+   */
+  async replyAuthorizedImage(
+    input: {
+      sessionID: string;
+      replyTo: string;
+      imageIndex: number;
+      signal?: AbortSignal;
+    },
+    origin: Origin = {},
+  ): Promise<{ request: RequestRecord; delivered: "waiting-ask" | "queued" } | undefined> {
+    await this.init();
+    if (input.signal?.aborted) throw new SessionCommsError("Image reply was aborted.");
+    const request = this.requests.get(input.replyTo);
+    if (
+      !request ||
+      request.kind !== "ask" ||
+      request.requestImage !== true ||
+      request.to !== input.sessionID ||
+      request.messageID === undefined
+    ) {
+      return undefined;
+    }
+    if (!this.openAsks(input.sessionID).some((open) => open.id === request.id)) return undefined;
+    const anchor = origin.source?.messageID;
+    if (!anchor) return undefined;
+    const messages = await this.ctx.session.context({ sessionID: input.sessionID });
+    if (input.signal?.aborted) throw new SessionCommsError("Image reply was aborted.");
+    if (!verifiedAskIn(messages, request)) return undefined;
+    const selected = selectSharedImageIfMarked(
+      messages,
+      anchor,
+      input.imageIndex,
+      (message) => this.verifiedPeerAdmission(message, input.sessionID),
+    );
+    if (!selected) return undefined;
+    if (input.signal?.aborted) throw new SessionCommsError("Image reply was aborted.");
+    return this.reply(
+      {
+        sessionID: input.sessionID,
+        replyTo: input.replyTo,
+        text: "",
+        attachments: [],
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      },
+      origin,
+      fingerprintOf(selected),
+    );
+  }
+
   async send(
     input: {
       sessionID: string;
@@ -880,6 +1815,136 @@ export class SessionCommsService {
     return { request, target };
   }
 
+  /**
+   * Sends one image either authorized by the current user prompt's exact first
+   * line or by a verified Session Comms received-image handle. Both paths keep
+   * the normal send permission and revalidate the bytes after the durable intent.
+   */
+  async sendImage(
+    input: {
+      sessionID: string;
+      target: string;
+      imageIndex?: number;
+      receivedImage?: string;
+      text?: string;
+      directory?: string;
+      signal?: AbortSignal;
+    },
+    origin: Origin = {},
+  ): Promise<{ request: RequestRecord; target: SessionSummary }> {
+    await this.init();
+    if (input.signal?.aborted) throw new SessionCommsError("Image send was aborted.");
+    const directIndex = input.imageIndex;
+    const receivedImage = input.receivedImage;
+    if ((directIndex === undefined) === (receivedImage === undefined)) {
+      throw new SessionCommsError("Provide exactly one image source: imageIndex or receivedImage.");
+    }
+    const text = input.text?.trim() ?? "";
+    if (text.length > MAX_TEXT_CHARS) {
+      throw new SessionCommsError(`Message text must not exceed ${MAX_TEXT_CHARS} characters.`);
+    }
+    const target = await this.resolveTarget(input.sessionID, input.target, input.directory, true);
+    const anchor = origin.source?.messageID;
+    if (!anchor) {
+      throw new SessionCommsError("An image send requires the calling tool message.");
+    }
+    const messages = await this.ctx.session.context({ sessionID: input.sessionID });
+    if (input.signal?.aborted) throw new SessionCommsError("Image send was aborted.");
+    const selected =
+      receivedImage !== undefined
+        ? await this.verifyReceivedImage(receivedImage, input.sessionID, anchor)
+        : selectSendImage(messages, anchor, directIndex!, target.id);
+    await this.assertPermission(input.sessionID, "session_comms.send", target.id, origin);
+    const sender = await senderSession(this.ctx, input.sessionID);
+    const requestID =
+      directIndex === undefined
+        ? newID("req")
+        : `req_${directImageID(
+            DIRECT_SEND_DOMAIN,
+            input.sessionID,
+            selected.messageID,
+            directIndex,
+            target.id,
+          )}`;
+    const nativeMessageID =
+      directIndex === undefined
+        ? newID("msg")
+        : `msg_${directImageID(
+            DIRECT_INBOX_DOMAIN,
+            input.sessionID,
+            selected.messageID,
+            directIndex,
+            target.id,
+          )}`;
+    if (this.requests.has(requestID)) {
+      throw new SessionCommsError(
+        "This image send authorization was already used or is still being processed. Send a fresh user message with a new directive.",
+      );
+    }
+    const request = this.newRequest("message", sender.id, target.id, text, []);
+    request.id = requestID;
+    request.owner = this.token;
+    this.requests.set(requestID, request);
+    const label = `Session Comms message ${request.id}`;
+    try {
+      await this.admit({
+        request,
+        envelope: this.bodyEnvelope("message", request.id, sender, text, [], nativeMessageID),
+        kind: "message",
+        targetID: target.id,
+        senderID: sender.id,
+        label,
+        requireConnected: true,
+        nativeMessageID,
+        provenance: {
+          messageID: nativeMessageID,
+          recipientID: target.id,
+          kind: "message",
+          requestID,
+          senderID: sender.id,
+        },
+        provenanceSource: selected,
+        ...(directIndex === undefined
+          ? {}
+          : { consume: () => this.consumeDirectAuthorization(requestID) }),
+        resolveImage: async () => {
+          if (input.signal?.aborted) throw new SessionCommsError("Image send was aborted.");
+          const fresh = await this.ctx.session.context({ sessionID: input.sessionID });
+          if (input.signal?.aborted) throw new SessionCommsError("Image send was aborted.");
+          const latest =
+            receivedImage !== undefined
+              ? await this.verifyReceivedImage(receivedImage, input.sessionID, anchor)
+              : selectLatestSendImage(fresh, selected.messageID, directIndex!, target.id);
+          if (
+            latest.mime !== selected.mime ||
+            latest.digest !== selected.digest ||
+            latest.sourceText !== selected.sourceText ||
+            latest.fileName !== selected.fileName
+          ) {
+            throw new SessionCommsError(
+              receivedImage !== undefined
+                ? "The received image no longer matches the admitted source; the image was not sent."
+                : "The authorized image no longer matches the current user prompt; the image was not sent.",
+            );
+          }
+          return identityOf(latest);
+        },
+      });
+    } catch (error) {
+      if (request.state === "admitted" && request.pending === undefined && request.inFlight) {
+        request.state = "failed";
+        request.failure = messageOf(error);
+        request.inFlight = false;
+        await this.tryWrite(request);
+        await this.prune();
+        await this.emit(request);
+      }
+      throw error;
+    }
+    await this.complete(request, label);
+    return { request, target };
+  }
+
   async ask(
     input: {
       sessionID: string;
@@ -888,6 +1953,7 @@ export class SessionCommsService {
       attachments: Attachment[];
       directory?: string;
       timeoutMs?: number;
+      requestImage?: boolean;
       signal?: AbortSignal;
     },
     origin: Origin = {},
@@ -909,6 +1975,7 @@ export class SessionCommsService {
       );
     }
     const request = this.newRequest("ask", sender.id, target.id, text, input.attachments);
+    if (input.requestImage === true) request.requestImage = true;
     const label = `Session Comms ask ${request.id}`;
     let resultPromise!: Promise<AskResult>;
     await this.admit({
@@ -939,11 +2006,35 @@ export class SessionCommsService {
       replyTo: string;
       text: string;
       attachments: Attachment[];
+      image?: string;
+      stagedImageToken?: string;
+      receivedImage?: string;
+      signal?: AbortSignal;
     },
     origin: Origin = {},
+    authorized?: AuthorizedImage,
   ): Promise<{ request: RequestRecord; delivered: "waiting-ask" | "queued" }> {
     await this.init();
-    const text = requiredText(input.text);
+    if (input.signal?.aborted) throw new SessionCommsError("Reply was aborted.");
+    if (input.image !== undefined && input.stagedImageToken !== undefined) {
+      throw new SessionCommsError("Use either image or stagedImageToken, not both.");
+    }
+    if (
+      input.receivedImage !== undefined &&
+      (input.image !== undefined || input.stagedImageToken !== undefined)
+    ) {
+      throw new SessionCommsError("Use one image source only.");
+    }
+    if (authorized !== undefined && (input.image !== undefined || input.stagedImageToken !== undefined)) {
+      throw new SessionCommsError("Use one image source only.");
+    }
+    const directImage = parseReplyImage(input.image);
+    const hasImage =
+      directImage !== undefined ||
+      input.stagedImageToken !== undefined ||
+      input.receivedImage !== undefined ||
+      authorized !== undefined;
+    const text = replyText(input.text, hasImage);
     const request = this.requestFor(input.replyTo, input.sessionID);
     if (request.state === "replied" || request.replyInFlight) {
       throw new SessionCommsError(`Duplicate reply for request ${quote(request.id)}.`);
@@ -954,8 +2045,52 @@ export class SessionCommsService {
       );
     }
     request.replyInFlight = true;
+    request.imageReplyInFlight = hasImage;
     try {
+      if (
+        hasImage &&
+        (request.pending !== undefined ||
+          request.inFlight ||
+          request.ackInFlight ||
+          request.cancelInFlight)
+      ) {
+        throw new SessionCommsError(
+          `Request ${quote(request.id)} has another protocol transition in progress; the image reply was not sent. Retry after it completes.`,
+        );
+      }
       await this.assertPermission(input.sessionID, "session_comms.reply", request.from, origin);
+      if (input.signal?.aborted) throw new SessionCommsError("Reply was aborted.");
+      let receivedSelected: SelectedImage | undefined;
+      if (input.receivedImage !== undefined) {
+        const anchor = origin.source?.messageID;
+        if (!anchor) {
+          throw new SessionCommsError("A received image reply requires the calling tool message.");
+        }
+        receivedSelected = await this.verifyReceivedImage(
+          input.receivedImage,
+          input.sessionID,
+          anchor,
+        );
+      }
+      const staged =
+        input.stagedImageToken === undefined
+          ? undefined
+          : this.reserveStagedImage(request, input.stagedImageToken, input.sessionID, origin);
+      const image =
+        staged === undefined && authorized === undefined && input.receivedImage === undefined
+          ? directImage
+          : undefined;
+      const preflight: ImageIdentity | undefined =
+        staged !== undefined
+          ? { mime: staged.mime, digest: staged.digest }
+          : authorized !== undefined
+            ? { mime: authorized.mime, digest: authorized.digest }
+            : receivedSelected !== undefined
+              ? { mime: receivedSelected.mime, digest: receivedSelected.digest }
+              : image === undefined
+                ? undefined
+                : imageIdentity(image);
+      const nativeMessageID = hasImage ? newID("msg") : undefined;
       const sender = await senderSession(this.ctx, input.sessionID);
       const envelope = this.responseEnvelope({
         kind: "reply",
@@ -963,14 +2098,17 @@ export class SessionCommsService {
         replyTo: request.id,
         body: text,
         attachments: input.attachments,
+        ...(nativeMessageID === undefined ? {} : { inboxMessageID: nativeMessageID }),
       });
       const label = `Reply for request ${request.id}`;
-      if (this.waiters.has(request.id)) {
+      const waiting = this.waiters.has(request.id);
+      if (waiting && !hasImage) {
         this.markReplied(request, text);
         this.settle(request.id, { status: "replied", request, envelope });
         await this.complete(request, label, { pruneOnSuccess: false });
         return { request, delivered: "waiting-ask" };
       }
+      // An image cannot be returned inline, so it is queued natively even while an ask waits.
       await this.deliver(request, {
         action: "reply",
         envelope,
@@ -979,12 +2117,26 @@ export class SessionCommsService {
         senderID: sender.id,
         intent: label,
         subject: `Reply ${request.id}`,
+        ...(image === undefined ? {} : { image }),
+        ...(staged === undefined ? {} : { staged }),
+        ...(authorized === undefined ? {} : { authorized }),
+        ...(input.receivedImage === undefined ? {} : { received: input.receivedImage }),
+        ...(preflight === undefined ? {} : { preflight }),
+        ...(origin.source?.messageID === undefined ? {} : { anchor: origin.source.messageID }),
+        ...(nativeMessageID === undefined ? {} : { nativeMessageID }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
       });
       this.markReplied(request, text);
+      if (waiting) {
+        this.settle(request.id, { status: "replied", request, envelope, imageQueued: true });
+        await this.complete(request, label, { pruneOnSuccess: false });
+        return { request, delivered: "queued" };
+      }
       await this.complete(request, label);
       return { request, delivered: "queued" };
     } finally {
       request.replyInFlight = false;
+      request.imageReplyInFlight = false;
     }
   }
 
@@ -1005,6 +2157,11 @@ export class SessionCommsService {
         `Acknowledgment for request ${quote(request.id)} is unconfirmed after an interruption. Do not resend automatically.`,
       );
     }
+    if (request.imageReplyInFlight) {
+      throw new SessionCommsError(
+        `An image reply is being delivered for request ${quote(request.id)}; the acknowledgment was not sent. Retry after it completes.`,
+      );
+    }
     request.ackInFlight = true;
     try {
       await this.assertPermission(input.sessionID, "session_comms.acknowledge", request.from, origin);
@@ -1016,7 +2173,7 @@ export class SessionCommsService {
         kind: "receipt",
         recipientID: request.from,
         note: "acknowledged",
-        body: `Peer acknowledged Session Comms request ${request.id}. Queue admission is not processing; this receipt confirms observation only.`,
+        body: "Peer acknowledged this Session Comms request. Queue admission is not processing; this receipt confirms observation only.",
         subject: `Acknowledgment ${request.id}`,
         intent: label,
       });
@@ -1060,6 +2217,11 @@ export class SessionCommsService {
         `Cancellation notice for request ${quote(request.id)} is unconfirmed after an interruption. Do not resend automatically.`,
       );
     }
+    if (request.imageReplyInFlight) {
+      throw new SessionCommsError(
+        `An image reply is being delivered for request ${quote(request.id)}; the cancellation notice was not sent. Retry after it completes.`,
+      );
+    }
     request.cancelInFlight = true;
     try {
       await this.assertPermission(input.sessionID, "session_comms.cancel", request.to, origin);
@@ -1074,7 +2236,7 @@ export class SessionCommsService {
         kind: "cancel-request",
         recipientID: request.to,
         note: "cancellation-requested",
-        body: `Cancellation requested for Session Comms request ${request.id}. The SDK cannot retract admitted input; work may already be processed.`,
+        body: "Cancellation was requested for this Session Comms request. The SDK cannot retract admitted input; work may already be processed.",
         subject: `Cancellation notice ${request.id}`,
         intent: label,
       });

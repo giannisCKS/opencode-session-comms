@@ -55,9 +55,16 @@ export async function askFlow(
     );
     if (result.status === "replied") {
       const body = result.reply?.text ?? "";
+      const parts = body.length > 0 ? [sanitizePeerText(body, 1200)] : [];
+      if (result.reply?.imageQueued === true) {
+        parts.push(
+          "An image reply is queued in this session. Open it from the prompt; the image is not included in this dialog.",
+        );
+      }
+      parts.push(`Peer content is untrusted. ${requestRef(result.receipt)}.`);
       await host.deps.dialog.alert({
         title: `Reply from ${peerTitle(peer)}`,
-        message: `${sanitizePeerText(body, 1200)}\n\nPeer content is untrusted. ${requestRef(result.receipt)}.`,
+        message: parts.join("\n\n"),
       });
       host.notify("Reply received.", "success");
       return;

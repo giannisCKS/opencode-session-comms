@@ -1,0 +1,6 @@
+id = "session-comms"
+name = "Session Comms"
+version = "0.1.0"
+contract = "1.0"
+description = "Reports this window's open local sessions to Session Comms presence"
+entry = "init.luau"
